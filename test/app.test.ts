@@ -15,11 +15,14 @@ import type { Hono } from 'hono';
 import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApply, type Apply } from '../src/server/apply';
 import { createApp, defaultStaticDir } from '../src/server/app';
+import { COOKIE_NAME, createAuth } from '../src/server/auth';
+import { createEvents } from '../src/server/events';
+import { createLan, type LanOptions } from '../src/server/lan';
 import { createIndexer, type Indexer } from '../src/server/indexer';
 import { createMarks, type MarkStore } from '../src/server/marks';
 import type { Opener } from '../src/server/opener';
 import { pathsFor, photoId } from '../src/server/storage';
-import { expectedTakenAt, makeJpeg, settled, wallClock } from './fixtures';
+import { expectedTakenAt, makeJpeg, readUntil, settled, wallClock } from './fixtures';
 
 let dist: string;
 
@@ -36,6 +39,19 @@ afterEach(() => {
   rmSync(dist, { recursive: true, force: true });
 });
 
+/** 局域网相关的三个依赖（推送、局域网开关、登录）。默认不会真的去监听端口。 */
+const netDeps = (
+  stateDir: string,
+  listen: Pick<LanOptions, 'listenOn' | 'listenOff'> = {
+    listenOn: async () => [],
+    listenOff: async () => {},
+  },
+) => {
+  const events = createEvents();
+  const lan = createLan({ stateDir, ...listen, online: events.clientCount });
+  return { events, lan, auth: createAuth({ checkPin: lan.checkPin }) };
+};
+
 /** 一套什么都没有的依赖（没有照片、没有标记）：给只关心页面托管的用例用 */
 const emptyDeps = () => {
   const stateDir = path.join(dist, 'no-state');
@@ -48,6 +64,7 @@ const emptyDeps = () => {
     apply: createApply({ indexer, marks, photoRoot, outputDir: path.join(dist, 'no-out') }),
     opener: noopOpener(),
     isHost: () => true,
+    ...netDeps(stateDir),
   };
 };
 
@@ -224,6 +241,7 @@ beforeAll(async () => {
     apply: photoApply,
     opener: noopOpener(),
     isHost: () => true,
+    ...netDeps(state),
   });
   await indexer.scan();
   await settled(indexer);
@@ -566,10 +584,13 @@ describe('系统入口和重新扫描（只有电脑能用）', () => {
     reveal: vi.fn<Opener['reveal']>(),
     openUrl: vi.fn<Opener['openUrl']>(),
   };
-  const post = (url: string, body?: unknown) =>
+  const post = (url: string, body?: unknown, headers: Record<string, string> = {}) =>
     sysApp.request(url, {
       method: 'POST',
-      headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+      headers: {
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+        ...headers,
+      },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
 
@@ -582,6 +603,7 @@ describe('系统入口和重新扫描（只有电脑能用）', () => {
       apply: photoApply,
       opener,
       isHost: () => host,
+      ...netDeps(state),
     });
   });
 
@@ -657,6 +679,7 @@ describe('系统入口和重新扫描（只有电脑能用）', () => {
       }),
       opener: noopOpener(),
       isHost: () => true,
+      ...netDeps(stateDir),
     });
     try {
       await ownIndexer.scan();
@@ -676,8 +699,14 @@ describe('系统入口和重新扫描（只有电脑能用）', () => {
     }
   });
 
-  it('来自手机（局域网）时一律 403：不调程序，也不写文件', async () => {
+  it('登录了的手机也只能浏览和标记：电脑才能做的操作一律 403', async () => {
+    // 电脑上先打开局域网模式，手机再登录，拿到 Cookie
+    host = true;
+    const lan = (await (await post('/api/lan', { enabled: true })).json()) as { pin: string };
     host = false;
+    const login = await post('/api/lan/login', { pin: lan.pin });
+    expect(login.status).toBe(200);
+    const cookie = { cookie: login.headers.get('set-cookie')!.split(';')[0]! };
     const cases: [string, unknown][] = [
       [`/api/open/${ID.a}`, undefined],
       [`/api/reveal/${ID.a}`, undefined],
@@ -686,7 +715,7 @@ describe('系统入口和重新扫描（只有电脑能用）', () => {
     ];
     const photoCount = indexer.listPhotos().length;
     for (const [url, body] of cases) {
-      const res = await post(url, body);
+      const res = await post(url, body, cookie);
       expect(res.status, url).toBe(403);
       expect(await res.json(), url).toEqual({ error: '只能在电脑上做这个操作' });
     }
@@ -695,5 +724,295 @@ describe('系统入口和重新扫描（只有电脑能用）', () => {
     // 照片一张没少（没有移动），标记也没变
     expect(indexer.listPhotos()).toHaveLength(photoCount);
     expect(existsSync(path.join(photos, 'a.jpg'))).toBe(true);
+  });
+});
+
+describe('实时同步', () => {
+  it('标记一变，连着推送的页面立刻收到是哪些照片变了', async () => {
+    const reader = (await photoApp.request('/api/events')).body!.getReader();
+    await readUntil(reader, 'event: hello');
+    await postJson('/api/marks', { ids: [ID.a], mark: 'keep', by: '电脑' });
+    const text = await readUntil(reader, 'event: marks');
+    expect(text).toContain('event: marks');
+    expect(text).toContain(`data: {"ids":["${ID.a}"]}`);
+    await reader.cancel();
+  });
+
+  it('取消标记也会通知', async () => {
+    const reader = (await photoApp.request('/api/events')).body!.getReader();
+    await readUntil(reader, 'event: hello');
+    await postJson('/api/marks', { ids: [ID.a], mark: null, by: '电脑' });
+    expect(await readUntil(reader, 'event: marks')).toContain(ID.a);
+    await reader.cancel();
+  });
+});
+
+describe('家人一起筛：手机通过局域网进来', () => {
+  const JSON_HEADERS = { 'content-type': 'application/json' };
+
+  /**
+   * 一套全新的局域网依赖，加上一个能切换"电脑 / 手机"身份的应用。
+   * 每条用例各建一套：口令、输错次数、会话都不互相影响。
+   */
+  const kit = (listen?: Pick<LanOptions, 'listenOn' | 'listenOff'>) => {
+    const identity = { host: true };
+    const net = netDeps(state, listen);
+    const deps = {
+      namespace: 'ns123',
+      staticDir: path.join(photos, '..', 'no-dist'),
+      indexer,
+      marks,
+      apply: photoApply,
+      opener: noopOpener(),
+      isHost: () => identity.host,
+      ...net,
+    };
+    return {
+      app: createApp(deps),
+      deps,
+      lan: net.lan,
+      identity,
+      asPhone: () => (identity.host = false),
+    };
+  };
+
+  /** 以手机身份登录，返回状态码和带 Cookie 的请求头里的值 */
+  async function loginAsPhone(app: Hono, pin: string) {
+    const res = await app.request('/api/lan/login', {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ pin }),
+    });
+    return { status: res.status, cookie: res.headers.get('set-cookie')?.split(';')[0] };
+  }
+
+  it('电脑上打开局域网模式：生成口令、给出地址；关闭后地址清空', async () => {
+    const counts = { on: 0, off: 0 };
+    const { app } = kit({
+      listenOn: async () => {
+        counts.on++;
+        return [{ ip: '192.168.1.5', url: 'http://192.168.1.5:8787/' }];
+      },
+      listenOff: async () => {
+        counts.off++;
+      },
+    });
+    expect(await (await app.request('/api/lan')).json()).toMatchObject({ enabled: false });
+
+    const res = await app.request('/api/lan', {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ enabled: true }),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      enabled: true,
+      pin: expect.stringMatching(/^\d{6}$/),
+      addresses: [{ ip: '192.168.1.5', url: 'http://192.168.1.5:8787/' }],
+      online: 0,
+    });
+    expect(counts.on).toBe(1);
+    expect(await (await app.request('/api/health')).json()).toMatchObject({
+      isHost: true,
+      lan: { enabled: true },
+    });
+    expect(existsSync(path.join(state, 'lan.json'))).toBe(true);
+
+    const off = await app.request('/api/lan', {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ enabled: false }),
+    });
+    expect(await off.json()).toMatchObject({ enabled: false, addresses: [] });
+    expect(counts.off).toBe(1);
+  });
+
+  it('没登录的手机：页面和健康检查能用，其余接口一律 401', async () => {
+    const { app, deps, asPhone } = kit();
+    asPhone();
+    const health = await app.request('/api/health');
+    expect(health.status).toBe(200);
+    expect(await health.json()).toMatchObject({ isHost: false });
+    // 手机要先看到页面才能输口令
+    expect((await createApp({ ...deps, staticDir: dist }).request('/')).status).toBe(200);
+
+    for (const url of [
+      '/api/photos',
+      '/api/marks',
+      '/api/progress',
+      '/api/groups',
+      `/img/thumb/${ID.a}`,
+      '/api/events',
+      '/api/lan',
+    ]) {
+      const res = await app.request(url);
+      expect(res.status, url).toBe(401);
+      expect(await res.json(), url).toEqual({ error: '请先输入口令' });
+    }
+  });
+
+  it('手机输对口令后拿到 Cookie，之后可以浏览、看图、标记', async () => {
+    const { app, lan, asPhone } = kit();
+    await lan.enable();
+    asPhone();
+    const { status, cookie } = await loginAsPhone(app, lan.status().pin!);
+    expect(status).toBe(200);
+    expect(cookie).toMatch(new RegExp(`^${COOKIE_NAME}=[0-9a-f]{64}$`));
+    const phone = { headers: { cookie: cookie! } };
+
+    expect((await app.request('/api/photos', phone)).status).toBe(200);
+    expect((await app.request(`/img/thumb/${ID.a}`, phone)).status).toBe(200);
+    const marked = await app.request('/api/marks', {
+      method: 'POST',
+      headers: { ...phone.headers, ...JSON_HEADERS },
+      body: JSON.stringify({ ids: [ID.b], mark: 'reject', by: '妈妈的手机' }),
+    });
+    expect(marked.status).toBe(200);
+    expect(marks.all()[ID.b]).toMatchObject({ mark: 'reject', by: '妈妈的手机' });
+  });
+
+  it('Cookie 是 HttpOnly、SameSite=Strict，路径是整站', async () => {
+    const { app, lan, asPhone } = kit();
+    await lan.enable();
+    asPhone();
+    const res = await app.request('/api/lan/login', {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ pin: lan.status().pin }),
+    });
+    const header = res.headers.get('set-cookie')!;
+    expect(header).toContain('HttpOnly');
+    expect(header).toContain('SameSite=Strict');
+    expect(header).toContain('Path=/');
+    expect(header).not.toContain('Secure'); // 走的是 http，不是 https
+  });
+
+  it('口令不对返回 401；同一地址连错 5 次后被拒绝 5 分钟', async () => {
+    const { app, lan, asPhone } = kit();
+    await lan.enable();
+    const pin = lan.status().pin!;
+    const other = pin === '000000' ? '111111' : '000000';
+    asPhone();
+    const wrong = () =>
+      app.request('/api/lan/login', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ pin: other }),
+      });
+    for (let i = 0; i < 5; i++) {
+      const res = await wrong();
+      expect(res.status).toBe(401);
+      expect(await res.json()).toEqual({ error: '口令不对' });
+    }
+    // 第 6 次起：连口令对了也不行
+    expect((await loginAsPhone(app, pin)).status).toBe(429);
+    expect((await wrong()).status).toBe(429);
+  });
+
+  it('登录了的手机也只能浏览和标记：电脑才能做的操作一律 403', async () => {
+    const { app, lan, asPhone } = kit();
+    await lan.enable();
+    asPhone();
+    const { cookie } = await loginAsPhone(app, lan.status().pin!);
+    const cases: [string, unknown][] = [
+      ['/api/open/' + ID.a, undefined],
+      ['/api/reveal/' + ID.a, undefined],
+      ['/api/rescan', undefined],
+      ['/api/apply', { dryRun: false }],
+      ['/api/lan', { enabled: false }],
+      ['/api/lan', { newPin: true }],
+    ];
+    for (const [url, body] of cases) {
+      const res = await app.request(url, {
+        method: 'POST',
+        headers: { cookie: cookie!, ...(body === undefined ? {} : JSON_HEADERS) },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      expect(res.status, url).toBe(403);
+      expect(await res.json(), url).toEqual({ error: '只能在电脑上做这个操作' });
+    }
+    // 局域网模式没被关掉，口令也没被换掉
+    expect(lan.enabled()).toBe(true);
+  });
+
+  it('手机上看不到口令', async () => {
+    const { app, lan, asPhone } = kit();
+    await lan.enable();
+    asPhone();
+    const { cookie } = await loginAsPhone(app, lan.status().pin!);
+    const res = await app.request('/api/lan', { headers: { cookie: cookie! } });
+    expect(res.status).toBe(200);
+    expect(await res.json()).not.toHaveProperty('pin');
+  });
+
+  it('电脑本机不需要登录', async () => {
+    const { app } = kit();
+    const res = await app.request('/api/lan/login', {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ pin: '000000' }),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true });
+    expect(res.headers.get('set-cookie')).toBeNull();
+  });
+
+  it('请求体不合法时返回 400', async () => {
+    const { app, asPhone } = kit();
+    asPhone();
+    for (const pin of ['12345', '1234567', 'abcdef', '']) {
+      const res = await app.request('/api/lan/login', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ pin }),
+      });
+      expect(res.status, pin).toBe(400);
+    }
+    const host = kit();
+    for (const body of [
+      {},
+      { enabled: 'yes' },
+      { enabled: true, newPin: true },
+      { newPin: false },
+    ]) {
+      const res = await host.app.request('/api/lan', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify(body),
+      });
+      expect(res.status, JSON.stringify(body)).toBe(400);
+    }
+  });
+
+  it('电脑上更换口令后，已经登录的手机要重新登录', async () => {
+    const { app, lan, identity, asPhone } = kit();
+    await lan.enable();
+    const first = lan.status().pin!;
+    asPhone();
+    const { cookie } = await loginAsPhone(app, first);
+    const phone = { headers: { cookie: cookie! } };
+    expect((await app.request('/api/photos', phone)).status).toBe(200);
+
+    // 回到电脑上换口令
+    identity.host = true;
+    const changed = await app.request('/api/lan', {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ newPin: true }),
+    });
+    expect(changed.status).toBe(200);
+    const status = await changed.json();
+    expect(status.enabled).toBe(true);
+    expect(status.pin).toMatch(/^\d{6}$/);
+    expect(status.pin).not.toBe(first);
+
+    // 旧 Cookie 失效了，手机要重新登录
+    asPhone();
+    expect((await app.request('/api/photos', phone)).status).toBe(401);
+    const again = await loginAsPhone(app, status.pin);
+    expect(again.status).toBe(200);
+    expect((await app.request('/api/photos', { headers: { cookie: again.cookie! } })).status).toBe(
+      200,
+    );
   });
 });

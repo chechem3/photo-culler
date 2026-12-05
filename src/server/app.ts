@@ -4,15 +4,24 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { Hono, type Context } from 'hono';
+import { setCookie } from 'hono/cookie';
 import { createMiddleware } from 'hono/factory';
 import { HTTPException } from 'hono/http-exception';
 import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
-import { DEFAULT_THRESHOLD_NAME, GROUP_THRESHOLDS, type PreviewSize } from '../shared/constants';
+import {
+  DEFAULT_THRESHOLD_NAME,
+  GROUP_THRESHOLDS,
+  PIN_DIGITS,
+  type PreviewSize,
+} from '../shared/constants';
 import type { Health, PhotoDto } from '../shared/types';
 import type { Apply } from './apply';
+import { COOKIE_NAME, remoteAddress, type Auth } from './auth';
+import type { Events } from './events';
 import { groups, similar, splitSessions, type GroupPhoto } from './grouping';
 import type { IndexedPhoto, Indexer } from './indexer';
+import type { Lan } from './lan';
 import type { MarkStore } from './marks';
 import type { Opener } from './opener';
 
@@ -27,6 +36,9 @@ export interface AppDeps {
   opener: Opener;
   /** 这次请求是不是来自电脑本机。手机（局域网）来的只能浏览和标记 */
   isHost: (c: Context) => boolean;
+  lan: Lan;
+  auth: Auth;
+  events: Events;
   /** 只给测试用：加一个必然出错的接口，验证出错时的返回 */
   debugError?: boolean;
 }
@@ -147,9 +159,33 @@ const applyBody = z.object({
   dryRun: z.boolean({ error: 'dryRun 要是 true 或 false' }).default(true),
 });
 
+const lanBody = z
+  .object({
+    enabled: z.boolean({ error: 'enabled 要是 true 或 false' }).optional(),
+    newPin: z.literal(true, { error: 'newPin 只能是 true' }).optional(),
+  })
+  .refine((body) => Number(body.enabled !== undefined) + Number(body.newPin !== undefined) === 1, {
+    error: '要么传 enabled，要么传 newPin: true',
+    path: ['body'],
+  });
+
+const loginBody = z.object({
+  pin: z
+    .string({ error: `口令是 ${PIN_DIGITS} 位数字` })
+    .regex(new RegExp(`^\\d{${PIN_DIGITS}}$`), { error: `口令是 ${PIN_DIGITS} 位数字` }),
+});
+
 /** 参数校验没通过：400，并说明是哪个参数 */
 function badRequest(c: Context, error: { issues: { message: string }[] }): Response {
   return c.json({ error: '参数不合法', issues: error.issues.map((issue) => issue.message) }, 400);
+}
+
+/** 给 zValidator 用的回调：参数没通过校验就返回 400 */
+function invalid(
+  result: { success: true } | { success: false; error: { issues: { message: string }[] } },
+  c: Context,
+): Response | undefined {
+  return result.success ? undefined : badRequest(c, result.error);
 }
 
 /** 不复制内存的 Uint8Array 视图。Response 的类型要求底层是 ArrayBuffer（读文件得到的都是）。 */
@@ -208,8 +244,71 @@ export function createApp(deps: AppDeps): Hono {
   const noSuchPhoto = (c: Context) => c.json({ error: '没有这张照片' }, 404);
 
   app.get('/api/health', (c) =>
-    c.json<Health>({ ok: true, namespace: deps.namespace, isHost: true, lan: { enabled: false } }),
+    c.json<Health>({
+      ok: true,
+      namespace: deps.namespace,
+      isHost: deps.isHost(c),
+      lan: { enabled: deps.lan.enabled() },
+    }),
   );
+
+  // 手机进来的请求必须先登录。页面文件、健康检查和登录接口不用
+  const OPEN_API = new Set(['/api/health', '/api/lan/login']);
+  app.use('*', async (c, next) => {
+    const { pathname } = new URL(c.req.url);
+    const guarded =
+      (pathname.startsWith('/api/') || pathname.startsWith('/img/')) && !OPEN_API.has(pathname);
+    if (guarded && !deps.isHost(c) && !deps.auth.authorized(c)) {
+      return c.json({ error: '请先输入口令' }, 401);
+    }
+    await next();
+  });
+
+  // ---- 家人一起筛 ----
+
+  app.get('/api/lan', (c) => {
+    const { pin, ...rest } = deps.lan.status();
+    // 口令只在电脑上显示
+    return c.json(deps.isHost(c) ? { ...rest, pin } : rest);
+  });
+
+  app.post('/api/lan', hostOnly, zValidator('json', lanBody, invalid), async (c) => {
+    const { enabled, newPin } = c.req.valid('json');
+    if (newPin) {
+      await deps.lan.newPin();
+      // 换了口令，已经登录的手机要重新登录
+      deps.auth.dropSessions();
+    } else if (enabled) {
+      await deps.lan.enable();
+    } else {
+      await deps.lan.disable();
+    }
+    return c.json(deps.lan.status());
+  });
+
+  app.post('/api/lan/login', zValidator('json', loginBody, invalid), (c) => {
+    // 电脑本机不需要登录
+    if (deps.isHost(c)) {
+      return c.json({ ok: true });
+    }
+    const result = deps.auth.login(c.req.valid('json').pin, remoteAddress(c));
+    if (result === 'blocked') {
+      return c.json({ error: '口令输错太多次，请 5 分钟后再试' }, 429);
+    }
+    if (result === 'wrong') {
+      return c.json({ error: '口令不对' }, 401);
+    }
+    setCookie(c, COOKIE_NAME, deps.auth.startSession(), {
+      path: '/',
+      httpOnly: true,
+      sameSite: 'Strict',
+    });
+    return c.json({ ok: true });
+  });
+
+  // ---- 服务端推送 ----
+
+  app.get('/api/events', (c) => deps.events.handler(c));
 
   if (deps.debugError) {
     app.get('/api/__boom', () => {
@@ -225,75 +324,46 @@ export function createApp(deps: AppDeps): Hono {
 
   app.get('/api/sessions', (c) => c.json(splitSessions(indexer.listPhotos())));
 
-  app.get(
-    '/api/groups',
-    zValidator('query', groupsQuery, (result, c) => {
-      if (!result.success) {
-        return badRequest(c, result.error);
-      }
-    }),
-    (c) => {
-      const { threshold = GROUP_THRESHOLDS[DEFAULT_THRESHOLD_NAME] } = c.req.valid('query');
-      return c.json(groups(forGrouping(), threshold));
-    },
-  );
+  app.get('/api/groups', zValidator('query', groupsQuery, invalid), (c) => {
+    const { threshold = GROUP_THRESHOLDS[DEFAULT_THRESHOLD_NAME] } = c.req.valid('query');
+    return c.json(groups(forGrouping(), threshold));
+  });
 
-  app.get(
-    '/api/photos/:id/similar',
-    zValidator('query', similarQuery, (result, c) => {
-      if (!result.success) {
-        return badRequest(c, result.error);
-      }
-    }),
-    (c) => {
-      const id = c.req.param('id');
-      if (!hasPhoto(id)) {
-        return noSuchPhoto(c);
-      }
-      const { threshold = GROUP_THRESHOLDS[DEFAULT_THRESHOLD_NAME], limit = 8 } =
-        c.req.valid('query');
-      return c.json(similar(id, forGrouping(), threshold, limit));
-    },
-  );
+  app.get('/api/photos/:id/similar', zValidator('query', similarQuery, invalid), (c) => {
+    const id = c.req.param('id');
+    if (!hasPhoto(id)) {
+      return noSuchPhoto(c);
+    }
+    const { threshold = GROUP_THRESHOLDS[DEFAULT_THRESHOLD_NAME], limit = 8 } =
+      c.req.valid('query');
+    return c.json(similar(id, forGrouping(), threshold, limit));
+  });
 
   app.get('/api/marks', (c) => c.json({ marks: deps.marks.all() }));
 
-  app.post(
-    '/api/marks',
-    zValidator('json', marksBody, (result, c) => {
-      if (!result.success) {
-        return badRequest(c, result.error);
-      }
-    }),
-    async (c) => {
-      const { ids, mark, by } = c.req.valid('json');
-      if (!ids.every(hasPhoto)) {
-        return noSuchPhoto(c);
-      }
-      await deps.marks.set(ids, mark, by);
-      return c.json({ marks: deps.marks.all() });
-    },
-  );
+  app.post('/api/marks', zValidator('json', marksBody, invalid), async (c) => {
+    const { ids, mark, by } = c.req.valid('json');
+    if (!ids.every(hasPhoto)) {
+      return noSuchPhoto(c);
+    }
+    const changed = await deps.marks.set(ids, mark, by);
+    // 立刻告诉所有在线的设备（发起的这一台也走推送，省得它自己猜）
+    if (changed.length > 0) {
+      deps.events.broadcast('marks', { ids: changed });
+    }
+    return c.json({ marks: deps.marks.all() });
+  });
 
-  app.post(
-    '/api/apply',
-    hostOnly,
-    zValidator('json', applyBody, (result, c) => {
-      if (!result.success) {
-        return badRequest(c, result.error);
-      }
-    }),
-    async (c) => {
-      const result = await deps.apply.run(c.req.valid('json'));
-      if (!result.dryRun && result.moved > 0) {
-        // 有照片挪走了，索引要跟上，页面上才不会继续显示它们
-        await deps.indexer.rescan().catch((error: Error) => {
-          console.error(`整理照片之后重新扫描出错：${error.message}`);
-        });
-      }
-      return c.json(result);
-    },
-  );
+  app.post('/api/apply', hostOnly, zValidator('json', applyBody, invalid), async (c) => {
+    const result = await deps.apply.run(c.req.valid('json'));
+    if (!result.dryRun && result.moved > 0) {
+      // 有照片挪走了，索引要跟上，页面上才不会继续显示它们
+      await deps.indexer.rescan().catch((error: Error) => {
+        console.error(`整理照片之后重新扫描出错：${error.message}`);
+      });
+    }
+    return c.json(result);
+  });
 
   app.post('/api/open/:id', hostOnly, async (c) => {
     const file = await originalFile(c.req.param('id'));
@@ -333,27 +403,19 @@ export function createApp(deps: AppDeps): Hono {
       : noSuchPhoto(c);
   });
 
-  app.get(
-    '/img/preview/:id',
-    zValidator('query', previewQuery, (result, c) => {
-      if (!result.success) {
-        return badRequest(c, result.error);
-      }
-    }),
-    async (c) => {
-      const { size = 1600 } = c.req.valid('query');
-      const data = await indexer.preview(c.req.param('id'), size);
-      return data
-        ? new Response(bytesView(data), {
-            headers: {
-              'Content-Type': 'image/jpeg',
-              'Content-Length': String(data.byteLength),
-              'Cache-Control': cacheControl(c),
-            },
-          })
-        : noSuchPhoto(c);
-    },
-  );
+  app.get('/img/preview/:id', zValidator('query', previewQuery, invalid), async (c) => {
+    const { size = 1600 } = c.req.valid('query');
+    const data = await indexer.preview(c.req.param('id'), size);
+    return data
+      ? new Response(bytesView(data), {
+          headers: {
+            'Content-Type': 'image/jpeg',
+            'Content-Length': String(data.byteLength),
+            'Cache-Control': cacheControl(c),
+          },
+        })
+      : noSuchPhoto(c);
+  });
 
   app.get('/img/original/:id', async (c) => {
     const file = await originalFile(c.req.param('id'));

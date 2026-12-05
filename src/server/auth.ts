@@ -28,24 +28,26 @@ function isLoopback(address: string): boolean {
   return v4 === '::1' || /^127\.\d+\.\d+\.\d+$/.test(v4);
 }
 
-/** 这次请求是不是来自这台电脑自己（回环地址）。家人用手机通过局域网连进来的不是。 */
+/**
+ * 这次请求是不是来自这台电脑自己（回环地址）。家人用手机通过局域网连进来的不是。
+ * 拿不到来源地址时也不算本机：宁可让接口拒绝，也不能把手机当成电脑放行。
+ */
 export function isHost(c: Context): boolean {
   let address: string;
   try {
     address = getConnInfo(c).remote.address ?? '';
   } catch {
-    // 不是经过网络来的请求（比如测试里直接调用），没有连接信息，当作本机
-    return true;
+    return false;
   }
   return isLoopback(address);
 }
 
-/** 请求来自哪个地址。不是经过网络来的请求记作 local。 */
+/** 请求来自哪个地址。拿不到时记作 unknown。 */
 export function remoteAddress(c: Context): string {
   try {
     return getConnInfo(c).remote.address ?? 'unknown';
   } catch {
-    return 'local';
+    return 'unknown';
   }
 }
 

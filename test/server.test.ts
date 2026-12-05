@@ -6,7 +6,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { Config } from '../src/server/config';
 import { startServer, type RunningServer } from '../src/server/server';
 import { namespace, pathsFor } from '../src/server/storage';
-import { makeJpeg, wallClock } from './fixtures';
+import { lanAddress, makeJpeg, readUntil, wallClock } from './fixtures';
 
 let tmp: string;
 let dist: string;
@@ -58,6 +58,16 @@ async function start(overrides: Partial<Config> = {}) {
   return server;
 }
 
+/** 等照片列表出来（索引在后台进行），返回列表 */
+async function untilPhotos(server: RunningServer): Promise<{ id: string; rel: string }[]> {
+  let list: { id: string; rel: string }[] = [];
+  for (let i = 0; i < 200 && list.length === 0; i++) {
+    list = (await (await fetch(`${server.url}api/photos`)).json()) as typeof list;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return list;
+}
+
 describe('startServer', () => {
   it('只监听 127.0.0.1，端口可以随机分配，并给出实际地址', async () => {
     const server = await start();
@@ -65,7 +75,8 @@ describe('startServer', () => {
     expect(server.port).toBeGreaterThan(0);
     const res = await fetch(`${server.url}api/health`);
     expect(res.status).toBe(200);
-    expect(((await res.json()) as { ok: boolean }).ok).toBe(true);
+    // 从本机地址来的，认得出是电脑本机
+    expect(await res.json()).toMatchObject({ ok: true, isHost: true, lan: { enabled: false } });
   });
 
   it('提供页面', async () => {
@@ -179,6 +190,120 @@ describe('startServer', () => {
       marks: Record<string, unknown>;
     };
     expect(marks[list[0]!.id]).toEqual({ mark: 'keep', by: '我的电脑', at: expect.any(String) });
+  });
+
+  it('标记一变，就连着推送的其它页面也能立刻收到', async () => {
+    writeFileSync(
+      path.join(tmp, 'photos', 'a.jpg'),
+      await makeJpeg({ width: 320, height: 200, takenAt: wallClock(0), offset: '+08:00' }),
+    );
+    const server = await start();
+    const list = await untilPhotos(server);
+    const open = async () => (await fetch(`${server.url}api/events`)).body!.getReader();
+    const mine = await open();
+    const other = await open();
+    await readUntil(mine, 'event: hello');
+    await readUntil(other, 'event: hello');
+
+    const posted = await fetch(`${server.url}api/marks`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ids: [list[0]!.id], mark: 'keep', by: '我的电脑' }),
+    });
+    expect(posted.status).toBe(200);
+    const started = Date.now();
+    const text = await readUntil(other, 'event: marks');
+    expect(text).toContain(list[0]!.id);
+    expect(Date.now() - started).toBeLessThan(1000);
+    await mine.cancel();
+    await other.cancel();
+  });
+
+  it('家人一起筛：开启后手机能通过局域网地址进来，要先输口令', async () => {
+    const ip = lanAddress();
+    if (!ip) {
+      console.warn('本机没有局域网地址，这条用例的后半部分没有跑');
+    }
+    writeFileSync(
+      path.join(tmp, 'photos', 'a.jpg'),
+      await makeJpeg({ width: 320, height: 200, takenAt: wallClock(0), offset: '+08:00' }),
+    );
+    const server = await start();
+    await untilPhotos(server);
+    const json = { 'content-type': 'application/json' };
+    // 本机没有局域网地址时，只能用本机地址把前半段跑完
+    const base = `http://${ip ?? '127.0.0.1'}:${server.port}`;
+    // 模拟手机：通过局域网地址访问
+    const post = (path: string, body: unknown, headers: Record<string, string> = {}) =>
+      fetch(`${base}${path}`, {
+        method: 'POST',
+        headers: { ...json, ...headers },
+        body: JSON.stringify(body),
+      });
+
+    // 默认关闭
+    expect(await (await fetch(`${server.url}api/lan`)).json()).toMatchObject({ enabled: false });
+    const on = await fetch(`${server.url}api/lan`, {
+      method: 'POST',
+      headers: json,
+      body: JSON.stringify({ enabled: true }),
+    });
+    const status = (await on.json()) as { enabled: boolean; pin: string; addresses: unknown[] };
+    expect(status.enabled).toBe(true);
+    expect(status.pin).toMatch(/^\d{6}$/);
+    if (!ip) {
+      return;
+    }
+    expect(status.addresses).toContainEqual({ ip, url: `${base}/` });
+
+    // 手机的进入方式：页面不用登录就能打开，接口要先登录
+    expect((await fetch(`${base}/`)).status).toBe(200);
+    expect((await fetch(`${base}/api/photos`)).status).toBe(401);
+    // 输对口令就拿到 Cookie
+    const login = await post('/api/lan/login', { pin: status.pin });
+    expect(login.status).toBe(200);
+    const cookie = login.headers.get('set-cookie')!.split(';')[0]!;
+    expect(await (await fetch(`${base}/api/photos`, { headers: { cookie } })).json()).toHaveLength(
+      1,
+    );
+    // 登录了也只能浏览和标记
+    expect((await post('/api/apply', { dryRun: false }, { cookie })).status).toBe(403);
+    // 口令不对返回 401；同一地址连错 5 次后被拒绝（这时口令对了也不行）
+    const other = status.pin === '000000' ? '111111' : '000000';
+    for (let i = 0; i < 5; i++) {
+      expect((await post('/api/lan/login', { pin: other })).status).toBe(401);
+    }
+    expect((await post('/api/lan/login', { pin: status.pin })).status).toBe(429);
+    // 已经登录的那台不受影响
+    expect((await fetch(`${base}/api/photos`, { headers: { cookie } })).status).toBe(200);
+
+    // 关闭后，这个地址就连不上了
+    const off = await fetch(`${server.url}api/lan`, {
+      method: 'POST',
+      headers: json,
+      body: JSON.stringify({ enabled: false }),
+    });
+    expect(await off.json()).toMatchObject({ enabled: false, addresses: [] });
+    await expect(fetch(`${base}api/health`)).rejects.toThrow();
+    // 本机照常能用
+    expect((await fetch(`${server.url}api/health`)).status).toBe(200);
+  });
+
+  it('用 lan: true 启动时，一开始就开着局域网模式', async () => {
+    const server = await start({ lan: true });
+    const status = (await (await fetch(`${server.url}api/lan`)).json()) as {
+      enabled: boolean;
+      pin: string;
+      addresses: { ip: string }[];
+    };
+    expect(status.enabled).toBe(true);
+    expect(status.pin).toMatch(/^\d{6}$/);
+    const ip = lanAddress();
+    if (ip) {
+      expect(status.addresses.map((address) => address.ip)).toContain(ip);
+      // 手机的进入方式也记在返回的状态里
+      expect(server.lan()).toMatchObject({ enabled: true });
+    }
   });
 
   it('不依赖当前工作目录', async () => {

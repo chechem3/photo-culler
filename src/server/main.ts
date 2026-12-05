@@ -40,6 +40,21 @@ async function main(argv: string[]): Promise<void> {
   await ensureBuilt(path.join(baseDir, 'dist'));
   const running = await startServer({ config });
   console.log(`出游照片筛选器已启动：${running.url}`);
+  // 用 --lan 启动时，把手机的进入方式和口令也打出来
+  const lan = running.lan();
+  if (lan.enabled) {
+    if (lan.addresses.length === 0) {
+      console.log(
+        '家人一起筛已开启，但没有找到局域网地址：电脑连上 Wi-Fi 后，在页面里关掉再打开一次。',
+      );
+    } else {
+      console.log('家人一起筛已开启，手机连同一个 Wi-Fi 后打开：');
+      for (const { url } of lan.addresses) {
+        console.log(`  ${url}`);
+      }
+      console.log(`  口令 ${lan.pin}`);
+    }
+  }
   if (config.openBrowser) {
     await opener.openUrl(running.url).catch((error: Error) => {
       console.warn(`没能自动打开浏览器，请手动打开上面的地址：${error.message}`);

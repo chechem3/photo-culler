@@ -19,8 +19,8 @@ describe('isHost', () => {
     expect(isHost(from('fe80::1a2b:3c4d:5e6f:7a8b'))).toBe(false);
   });
 
-  it('不是经过网络来的请求（测试里直接调用）当作本机', () => {
-    expect(isHost({} as Context)).toBe(true);
+  it('拿不到来源地址时不算本机：宁可拒绝，也不能把手机当成电脑', () => {
+    expect(isHost({} as Context)).toBe(false);
   });
 });
 

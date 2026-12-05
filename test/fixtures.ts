@@ -1,4 +1,5 @@
 import sharp from 'sharp';
+import { networkInterfaces } from 'node:os';
 import type { Progress } from '../src/shared/types';
 import type { Indexer } from '../src/server/indexer';
 
@@ -99,4 +100,32 @@ export async function settled(indexer: Indexer): Promise<Progress> {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   throw new Error(`后台队列没有跑完：${JSON.stringify(indexer.progress())}`);
+}
+
+/** 从服务端推送的流里读到出现指定内容为止，返回读到的全部文字。 */
+export async function readUntil(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  needle: string,
+): Promise<string> {
+  let text = '';
+  for (let i = 0; i < 100 && !text.includes(needle); i++) {
+    const { value, done } = await reader.read();
+    if (done) {
+      break;
+    }
+    text += new TextDecoder().decode(value);
+  }
+  return text;
+}
+
+/** 本机的局域网 IPv4 地址（不是 127.0.0.1 的那种）；没有就返回 undefined */
+export function lanAddress(): string | undefined {
+  for (const infos of Object.values(networkInterfaces())) {
+    for (const info of infos ?? []) {
+      if (info.family === 'IPv4' && !info.internal) {
+        return info.address;
+      }
+    }
+  }
+  return undefined;
 }
