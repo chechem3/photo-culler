@@ -32,7 +32,8 @@ const runDetached: Runner = (command, args) =>
     });
   });
 
-const runDialog: DialogRunner = (command, args) =>
+/** 启动一个系统程序并等它跑完，拿标准输出（选择文件夹的窗口用）。退出码不是 0 就拒绝。 */
+export const runDialog: DialogRunner = (command, args) =>
   new Promise<string>((resolve, reject) => {
     const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     let out = '';
@@ -54,18 +55,24 @@ const runDialog: DialogRunner = (command, args) =>
   });
 
 /**
- * 系统自带的"选择文件夹"窗口（Windows Forms 的 FolderBrowserDialog）。
+ * 系统自带的"选择文件夹"窗口：带地址栏、能粘贴路径的那一种（Windows Forms 的 OpenFileDialog，
+ * 关掉"名字必须是真的"的检查，当成选文件夹用）。文件名一栏先填上"选择这个文件夹"，
+ * 进到哪个文件夹以后点"打开"，取的就是那个文件夹。
  * 用 PowerShell 调，线程得是单线程单元（STA），5.1 的 powershell.exe 加 -STA 就是。
- * 输出编码先设成 UTF-8，中文路径才不会乱。
+ * 输出编码先设成 UTF-8，中文路径才不会乱。选中时输出文件夹的路径，取消时什么都不输出。
  */
-const PICK_FOLDER_SCRIPT = [
+export const FOLDER_DIALOG_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
   '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
   'Add-Type -AssemblyName System.Windows.Forms',
   '$owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }',
-  '$dialog = New-Object System.Windows.Forms.FolderBrowserDialog',
-  '$dialog.ShowNewFolderButton = $false',
-  'if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($dialog.SelectedPath) }',
+  '$dialog = New-Object System.Windows.Forms.OpenFileDialog',
+  "$dialog.Title = '选择照片文件夹'",
+  '$dialog.ValidateNames = $false',
+  '$dialog.CheckFileExists = $false',
+  "$dialog.FileName = '选择这个文件夹'",
+  '$ok = $dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK',
+  'if ($ok -and $dialog.FileName) { [Console]::Out.Write([System.IO.Path]::GetDirectoryName($dialog.FileName)) }',
 ].join('; ');
 
 export function createOpener(
@@ -93,7 +100,7 @@ export function createOpener(
           '-NonInteractive',
           '-STA',
           '-Command',
-          PICK_FOLDER_SCRIPT,
+          FOLDER_DIALOG_SCRIPT,
         ]);
         const picked = out.trim();
         return picked === '' ? undefined : picked;
