@@ -25,8 +25,12 @@ export default tseslint.config(
       parserOptions: { parser: tseslint.parser },
       globals: { ...globals.browser },
     },
-    // 未定义的变量交给 TypeScript 检查（和 typescript-eslint 对 .ts 的处理一致）
-    rules: { 'no-undef': 'off' },
+    rules: {
+      // 未定义的变量交给 TypeScript 检查（和 typescript-eslint 对 .ts 的处理一致）
+      'no-undef': 'off',
+      // 计划里定下的组件名；Lightbox 是行话里的一个词
+      'vue/multi-word-component-names': ['error', { ignores: ['Lightbox'] }],
+    },
   },
   {
     files: ['src/web/**', 'vite.config.ts'],
