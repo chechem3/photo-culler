@@ -51,7 +51,15 @@ mr:                   # gsw-ship 开完 MR/PR 后填链接
 
 ## Decision
 
-这个人的反馈已经全部落实：网页预览为主、文件方式并存，见"应用筛选与系统入口"；引入框架，见第 1 节；照片不进 GitHub，见"开发与发布安排"；打包成独立应用，见第 9 节；手机通过局域网一起标记，见第 6 节。
+这个人的反馈已经全部落实：网页预览为主、文件方式并存，见第 7 节；引入框架，见第 1 节和 Detailed design；手机通过局域网一起标记，见第 6 节；照片不进 GitHub，见"开发与发布安排"；打包成独立应用，见第 9 节。技术栈、目录、模块怎么连的细节写在后面的 Detailed design。
+
+下面几处是按建议答案先写的取舍，标为**待确认**，批准这份计划才算定案：
+
+1. 待确认："应用筛选"和两个系统入口只在电脑上可用，手机端只做浏览和标记（第 6 节）。
+2. 待确认：手机上不加载原图，最高放大到 3200px 预览（第 6 节）。
+3. 待确认：手机登录一次即可，工具重启后要重新登录（第 6 节）。
+4. 待确认："保留"默认复制到 `保留/`，"删除"默认移动到 `待删除/`（第 7 节）。
+5. 待确认：打包方向选 Electron（第 9 节）。
 
 ### 目标与边界
 
@@ -69,45 +77,18 @@ mr:                   # gsw-ship 开完 MR/PR 后填链接
 
 不在本计划内：并排对比视图、星级评分、把标记写回 XMP、把跨时段的相似照片并进组、物理删除文件、JPEG 以外的格式（RAW、HEIC、视频）、打包成本身（设计见第 9 节，等工具完成后再单独立项）。
 
-### 1. 形态与技术选型
+### 1. 形态与关键取舍
 
 本地网页应用：`npm install` 之后 `npm start`，启动一个 Node 进程，同时提供接口和打包好的页面，并自动打开浏览器 `http://127.0.0.1:8787`。按这个人的要求引入成熟框架，不再用零依赖的裸 JavaScript。电脑和手机共用同一套页面，按屏幕宽度和是否触屏切换布局与手势。
 
-| 项 | 选择 | 它是什么 | 理由 |
-|---|---|---|---|
-| 语言 | TypeScript，前后端统一 | 给 JavaScript 加上类型约束 | 数据结构和接口有类型，改错地方在编译期就报错 |
-| 前端框架 | Vue 3 + Vite | Vue 把界面写成一个个组件；Vite 负责开发时热更新和打包 | 这个人在三个方案里选了它；响应式、过渡、弹层都是自带的，不用再挑状态库 |
-| 后端框架 | Hono（`@hono/node-server`）+ zod | Hono 把 `/api/…` 请求分发给处理函数；zod 校验请求参数 | 轻量、TypeScript 优先；实测参数不合法时自动返回 400 |
-| 运行 | Node.js 22 + `tsx` | Node 是执行代码的程序；`tsx` 让它直接运行 `.ts` 文件，服务端不用单独编译 | 本机已有 v22.22.3 |
-| 图像处理 | `sharp` | Node 里读写、缩放、旋转图片的库 | 安装 24 秒；26MP JPG：缩略图约 120ms、1600px 预览约 160ms、3200px 预览约 225ms、全尺寸解码约 175ms |
-| EXIF 读取 | `exifreader` | 读取照片里由相机写入的拍摄信息的库 | 纯 JS；能读 X100V 的拍摄时间+时区、方向、曝光参数 |
-| 实时同步 | 服务端推送（SSE） | 服务器主动把变化推给页面，浏览器自带的 `EventSource` 就能接收 | 单向推送够用，不需要额外依赖 |
-| 二维码 | `qrcode` | 把访问地址画成二维码图片的库 | 手机扫码直接进入，不用手输地址和口令 |
-| 测试 | Vitest（+ `@vue/test-utils`、happy-dom） | 跑单元测试和组件测试 | 实测通过，含测试内调用 `sharp`、挂载 Vue 组件 |
-| 代码规范 | ESLint（typescript-eslint、eslint-plugin-vue）+ Prettier | ESLint 找出可疑写法，Prettier 统一格式 | 实测通过 |
-
-以上选型 2026-12-05 在本机用临时目录里的最小工程实测过：依赖安装约 2.5 分钟，类型检查 3 秒，打包 0.14 秒，页面和静态资源响应 2–6 毫秒，测试与代码规范检查全部通过。
+选型的结论：前后端统一用 TypeScript；界面用 Vue 3 + Vite；接口用 Hono；图片处理用 sharp；读拍摄信息用 exifreader；测试用 Vitest。每一项是什么、为什么是它、备选是谁，见 Detailed design 的 Tech stack。
 
 版本约束：TypeScript 取 6.0.x，不用最新的 7.0，因为 typescript-eslint 目前只支持到 6.0。
 
-### 2. 目录与配置
-
-```
-<项目根>/
-  package.json  tsconfig.json  vite.config.ts  eslint.config.mjs  photo-culler.config.json  README.md
-  src/
-    server/   main.ts  server.ts  config.ts  app.ts  indexer.ts  similarity.ts  marks.ts  apply.ts
-              opener.ts  lan.ts  auth.ts  events.ts
-    web/      main.ts  App.vue  components/（网格、大图预览、应用对话框、家人一起筛等）
-    shared/   types.ts（接口的数据类型）  constants.ts（阈值、会话间隔等）
-  test/      *.test.ts
-  scripts/   acceptance.ts
-  dist/                                              # 构建产物
-  原始照片/   筛选结果/   .photo-culler/   node_modules/   # 这几项都不进 git
-```
+### 2. 配置与运行方式
 
 - 默认配置：`photoRoot: "原始照片"`、`outputDir: "筛选结果"`、`stateDir: ".photo-culler"`、`port: 8787`。命令行 `--root <目录> --out <目录> --port <端口> --lan --no-open` 可覆盖（R5）。
-- `.photo-culler/` 里分两样：`cache/`（索引、缩略图、预览图，可随时删掉重建）和 `marks/`（标记，独立于缓存，清缓存不丢标记）。两者按 `photoRoot` 绝对路径的哈希分名字空间，换目录互不串。
+- `.photo-culler/` 里分三样：`cache/`（索引、缩略图、预览图，可随时删掉重建）、`marks/`（标记，独立于缓存，清缓存不丢标记）、`lan.json`（局域网口令）。缓存和标记按 `photoRoot` 绝对路径的哈希分名字空间，换目录互不串。
 - 启动校验：`outputDir`、`stateDir` 不得位于 `photoRoot` 之内，否则报错退出（R6）。
 - 常用命令：`npm run dev` 同时启动接口（改动自动重启）和页面（热更新），调试用；`npm run build` 做类型检查并打包到 `dist/`；`npm start` 单进程运行并在浏览器打开（没有构建产物时先自动构建）；`npm test`、`npm run lint`、`npm run check` 分别是测试、代码规范、验收。
 - 为打包预留的约束（R8）：`server.ts` 导出 `startServer(options)`，返回 `{url, close}`；`main.ts` 只负责解析命令行并调用它。页面文件按代码文件自身的位置定位，不依赖"当前工作目录"；配置、状态目录一律解析成绝对路径；端口允许传 0（由系统随机分配）。
@@ -271,13 +252,368 @@ mr:                   # gsw-ship 开完 MR/PR 后填链接
 
 - 运行时：真正执行代码的程序，这里指 Node.js（版本 22）。
 - ESM：JavaScript 官方的模块写法，用文件里的 `import` / `export` 把代码拆成多个文件，对应旧写法 `require`。用了 TypeScript 和 Vite 之后默认就是它，不需要额外设置。
-- TypeScript：带类型标注的 JavaScript，写错变量名、传错参数会在编译时报错，而不是运行时才出问题。
 - EXIF：相机写进照片文件里的拍摄信息，比如拍摄时间、照片方向、光圈、快门、ISO。本工具用它来排序和分段，并据此把竖拍的照片转正。
 - sharp：Node 里处理图片的库，负责把 8–17MB 的原图缩成缩略图和预览图。
 - Cookie：浏览器替网站记住的一小段信息。手机输入一次口令后，服务端用 Cookie 记住这台设备已登录。
 - 服务端推送（SSE）：服务器在有新变化时主动通知页面的一种标准方式。
 - Electron：把浏览器内核和 Node 打包在一起、用来做桌面应用的框架。VS Code 就是它做的。
 - asar：Electron 把许多文件打成一个包的归档格式。
+
+## Detailed design
+
+这一节给实现者照着起工程用：用什么、放哪里、模块怎么连。对外行为以上面的 Decision 为准。
+
+### Tech stack
+
+| 层面 | 选型 | 版本 | 用途 | 理由 |
+|---|---|---|---|---|
+| 运行时 | Node.js | 22（本机 v22.22.3） | 执行服务端代码 | 本机已有；sharp 要求 20.9 以上 |
+| 语言 | TypeScript | 6.0 | 前后端统一的开发语言 | 给 JavaScript 加类型，改错地方在编译期就报错。不用最新的 7.0：代码检查工具 typescript-eslint 目前只支持到 6.0 |
+| 类型检查 | vue-tsc | 3.4 | 检查 `.vue` 文件里的类型 | Vue 官方工具，和 TypeScript 6.0 搭配实测通过 |
+| 服务端运行 | tsx | 4.23 | 直接运行 `.ts`，服务端不用单独编译 | 实测直接启动。备选：先编译成 JavaScript 再运行，开发时每次改动多一步 |
+| 前端框架 | Vue 3 | 3.5 | 把界面写成组件 | 这个人在三个方案里选了它。备选 React 19.3：要留意 Hook 规则，弹窗和状态常要再选配套库 |
+| 前端构建 | Vite + @vitejs/plugin-vue | 8.4 / 6.1 | 开发时热更新，使用时打包页面 | 实测打包 0.14 秒。备选：全栈框架 Nuxt 4.7 或 Next.js 16.5，概念多、构建重，本地小工具用不上 |
+| 后端框架 | Hono + @hono/node-server | 4.13 / 2.1 | 路由、Cookie、服务端推送、取请求来源地址 | 轻量、TypeScript 优先；这几项能力都已实测。备选 Express 5.3：最经典，但类型和参数校验要自己另配 |
+| 参数校验 | zod + @hono/zod-validator | 4.6 / 0.9 | 校验请求参数 | 实测参数不合法时自动返回 400 |
+| 图像处理 | sharp | 0.35 | 缩略图、两级预览、相似度特征 | 实测 26MP JPG：缩略图约 120ms、1600px 预览约 160ms、3200px 预览约 225ms。备选 ffmpeg（本机已有）：它是独立程序，要由服务端逐张调用，集成和出错处理更麻烦 |
+| EXIF 读取 | exifreader | 4.57 | 读拍摄时间、方向、曝光参数 | 纯 JS，实测能读 X100V 的拍摄时间和时区。备选：sharp 自带的元数据只给方向和尺寸，拍摄时间要自己解析原始字节 |
+| 实时同步 | 服务端推送 SSE（Hono 的 `streamSSE` + 浏览器自带的 `EventSource`） | 随 Hono，浏览器内置 | 把标记变化推给所有设备 | 单向推送够用，不加依赖；实测能收到事件。备选 WebSocket：要自己管连接和重连，多一个依赖 |
+| 二维码 | qrcode | 1.5 | 把地址和口令画成二维码 | 纯 JS；实测能生成图片。备选：不画二维码，手机手输地址和口令 |
+| 测试 | Vitest + @vue/test-utils + happy-dom | 5.1 / 2.6 / 21.0 | 单元测试和组件测试 | 实测通过，含测试内调用 sharp、挂载 Vue 组件 |
+| 代码规范 | ESLint + typescript-eslint + eslint-plugin-vue + Prettier | 10.16 / 8.74 / 10.13 / 3.10 | 找出可疑写法，统一代码格式 | 实测通过 |
+| 打包（后续阶段，未实测） | Electron + electron-builder | 45.6 / 26.2 | 做成桌面应用 | 见第 9 节。备选：Node 单文件可执行程序 |
+
+以上版本是 2026-12-05 查到的当前版本。除最后一行外都在本机用临时目录里的最小工程实测过：依赖安装约 2.5 分钟，类型检查 3 秒，打包 0.14 秒，页面和静态资源响应 2–6 毫秒，测试与代码规范检查通过；服务端推送、Cookie 登录、按来源地址区分电脑和手机、二维码生成也各自实测通过。
+
+给没接触过的人：TypeScript 是带类型标注的 JavaScript；Vite 是把页面代码整理成浏览器能直接用的文件的工具；Hono 是服务端接收网页请求的小框架；zod 用来检查传进来的参数对不对；SSE 是服务器主动把新消息推给页面的标准方式；Vitest 是跑测试的工具。
+
+### Architecture
+
+实线是调用，箭头上的字是传过去的东西；虚线是读写文件或调用系统程序。
+
+服务端的模块和外部边界：
+
+```mermaid
+flowchart TB
+    PC(["电脑浏览器"])
+    Phone(["家人手机"])
+    MAIN["main<br/>解析命令行，启动服务，打开浏览器"]
+    SRV["server<br/>组装各模块，监听地址"]
+    subgraph api["接口层"]
+        APP["app<br/>路由，静态页面，鉴权，错误处理"]
+        AUTH["auth<br/>区分电脑端和手机端，口令，Cookie"]
+        EV["events<br/>服务端推送"]
+        LAN["lan<br/>局域网开关，口令，地址，在线数"]
+    end
+    subgraph core["业务"]
+        IDX["indexer<br/>扫描，增量，后台队列"]
+        IMG["images<br/>缩略图，预览，特征"]
+        GRP["grouping<br/>会话，相似度，分组"]
+        MK["marks<br/>标记读写"]
+        AP["apply<br/>复制，移动，清单"]
+        OP["opener<br/>调系统程序"]
+    end
+    subgraph base["基础"]
+        CFG["config<br/>读配置，校验"]
+        ST["storage<br/>状态目录，原子写"]
+    end
+    Photos[("原始照片，只读")]
+    Out[("筛选结果")]
+    State[(".photo-culler")]
+    Sys["系统看图软件、资源管理器、默认浏览器"]
+
+    PC -->|"HTTP，127.0.0.1"| APP
+    Phone -->|"HTTP，局域网地址，带 Cookie"| APP
+    MAIN -->|"读取并校验"| CFG
+    MAIN -->|"Config"| SRV
+    MAIN -->|"打开浏览器"| OP
+    SRV -->|"组装"| APP
+    SRV -->|"组装"| AUTH
+    SRV -->|"组装"| EV
+    SRV -->|"组装"| LAN
+    SRV -->|"启动扫描"| IDX
+    SRV -->|"取状态目录"| ST
+    APP --> AUTH
+    APP -->|"有变化时广播"| EV
+    APP --> LAN
+    APP --> IDX
+    APP --> GRP
+    APP --> MK
+    APP --> AP
+    APP --> OP
+    AUTH -->|"取口令"| LAN
+    LAN -->|"在线设备数"| EV
+    LAN -->|"读写口令"| ST
+    IDX --> IMG
+    IDX -->|"索引和缓存"| ST
+    MK -->|"标记文件"| ST
+    AP -->|"按 id 找文件"| IDX
+    AP -->|"读标记"| MK
+    Photos -.-> IDX
+    Photos -.-> IMG
+    Out -.-> AP
+    State -.-> ST
+    OP --> Sys
+```
+
+页面里的模块，以及它们怎么用接口：
+
+```mermaid
+flowchart LR
+    PC(["电脑上的使用者"])
+    Phone(["家人的手机"])
+    subgraph web["页面，src/web"]
+        APPV["App.vue<br/>全局状态，电脑或手机布局，顶栏计数"]
+        GRID["PhotoGrid.vue<br/>网格"]
+        LB["Lightbox.vue<br/>大图预览"]
+        LANP["LanPanel.vue<br/>家人一起筛"]
+        AD["ApplyDialog.vue<br/>应用筛选"]
+        COMP["composables<br/>useApi、useEvents、useMarks、usePreferences"]
+    end
+    SRVAPP["服务端的 app<br/>接口和图片"]
+    LS[("浏览器 localStorage")]
+
+    PC --> APPV
+    Phone --> APPV
+    APPV --> GRID
+    APPV --> LB
+    APPV --> LANP
+    APPV --> AD
+    GRID -->|"照片、组、标记、偏好"| COMP
+    LB -->|"标记、相似照片、偏好"| COMP
+    LANP -->|"开关、口令"| COMP
+    AD -->|"预览、执行"| COMP
+    COMP -->|"HTTP 请求"| SRVAPP
+    SRVAPP -->|"服务端推送"| COMP
+    COMP -.->|"本设备的界面偏好"| LS
+```
+
+主流程（第一次在电脑上使用）：
+
+```mermaid
+sequenceDiagram
+    participant U as 使用者
+    participant P as 页面
+    participant A as app
+    participant I as indexer
+    participant G as grouping
+    participant M as marks
+    U->>P: 打开 http://127.0.0.1:8787
+    P->>A: GET /api/photos
+    A->>I: listPhotos()
+    I-->>A: 照片列表，后台可能还在补齐
+    A->>G: splitSessions(photos)
+    G-->>A: 会话
+    A-->>P: 照片和会话
+    loop 缩略图进入视口
+        P->>A: GET /img/thumb/id
+        A->>I: thumb(id)
+        alt 缓存里有
+            I-->>A: 直接读文件
+        else 还没有
+            I->>I: 插到后台队列最前面，生成
+            I-->>A: JPEG
+        end
+        A-->>P: 图片
+    end
+    U->>P: 打开大图，按 P 标为保留
+    P->>A: POST /api/marks
+    alt 请求来自手机且没登录
+        A-->>P: 401
+    else 参数不合法
+        A-->>P: 400
+    else 正常
+        A->>M: set，ids、keep、设备名
+        M-->>A: 变化的 id
+        A->>A: 广播 marks 事件
+        A-->>P: 200
+    end
+    U->>P: 应用筛选，先预览再执行
+    P->>A: POST /api/apply
+    alt 请求来自手机
+        A-->>P: 403，手机不能执行
+    else 请求来自电脑
+        A-->>P: 清单或执行结果
+    end
+```
+
+后台任务（启动后的索引队列，页面请求可以插队）：
+
+```mermaid
+sequenceDiagram
+    participant S as server
+    participant I as indexer
+    participant G as images
+    participant T as storage
+    participant A as app
+    S->>I: scan()
+    I->>T: 读旧索引
+    I->>I: 按大小和修改时间找出新增、变更、消失
+    par 后台队列，并发 4
+        loop 每张待处理的照片
+            I->>G: 特征，然后缩略图，然后 1600px 预览
+            G-->>I: 结果
+            I->>T: 写缓存文件，每批原子写索引
+            I->>I: 更新进度
+        end
+    and 同时响应页面请求
+        A->>I: 要缩略图或预览图，缓存里没有
+        I->>I: 插到队列最前面
+        I-->>A: 生成后返回
+    end
+    Note over I,T: 中途退出或断电：下次启动按大小和修改时间重做没完成的
+```
+
+并发（多台设备同时标记）：
+
+```mermaid
+sequenceDiagram
+    participant A1 as 手机甲
+    participant X as app
+    participant M as marks
+    participant E as events
+    participant H as 电脑页面
+    participant B as 手机乙
+    A1->>X: POST /api/marks，标为删除
+    X->>X: 来自局域网，Cookie 有效
+    X->>M: set，ids、reject、手机甲
+    M->>M: 写入文件，同一张以最后一次为准
+    M-->>X: 变化的 id
+    X->>E: broadcast，marks，ids
+    par
+        E-->>H: marks 事件
+    and
+        E-->>B: marks 事件
+    end
+    H->>X: GET /api/marks
+    X-->>H: 最新标记
+    B->>X: GET /api/marks
+    X-->>B: 最新标记
+```
+
+失败恢复（写文件失败、执行筛选时个别文件失败）：
+
+```mermaid
+sequenceDiagram
+    participant X as app
+    participant M as marks
+    participant T as storage
+    participant P as apply
+    X->>M: set
+    M->>T: 先写临时文件，再改名
+    alt 写入失败
+        T-->>M: 报错，原文件没被碰
+        M-->>X: 失败
+        X-->>X: 返回 500
+        X->>X: 广播 marks，各设备回到文件里的状态
+    else 写入成功
+        M-->>X: 变化的 id
+    end
+    X->>P: run，dryRun 为 false
+    loop 逐个文件
+        alt 复制或移动失败
+            P->>P: 记进 errors，继续下一个
+        else 成功
+            P->>P: 计数
+        end
+    end
+    P-->>X: copied、moved、errors
+    X->>X: 提示执行后重新扫描
+```
+
+### Directory structure
+
+```
+photo-culler/
+  package.json               依赖和六个命令：dev、build、start、test、lint、check
+  photo-culler.config.json   配置：照片目录、输出目录、状态目录、端口
+  vite.config.ts             页面构建配置；开发时把 /api、/img 转发给接口
+  tsconfig.json              TypeScript 配置
+  eslint.config.mjs          代码规范配置
+  README.md                  安装、使用、家人一起筛、快捷键、两份走查清单
+  src/
+    server/                  服务端，一个模块一个文件（见模块表）
+    web/
+      App.vue                根组件
+      main.ts                页面入口
+      components/            PhotoGrid、Lightbox、LanPanel、ApplyDialog
+      composables/           useApi、useEvents、useMarks、usePreferences
+    shared/
+      types.ts               接口的数据类型，前后端共用
+      constants.ts           阈值、会话间隔、图片尺寸等常量
+  test/                      Vitest 测试，每个模块一个 <模块名>.test.ts
+  scripts/
+    acceptance.ts            验收脚本（npm run check）
+  doc/plans/                 计划
+  dist/                      页面构建产物，不进 git
+  原始照片/                   这个人的照片，不进 git
+  筛选结果/                   应用筛选的输出，不进 git
+  .photo-culler/             状态目录：cache、marks、lan.json，不进 git
+  node_modules/              依赖，不进 git
+```
+
+### Modules and data
+
+| 模块 | 职责 | 对外接口 | 依赖谁 |
+|---|---|---|---|
+| `server/main` | 解析命令行，读配置，启动服务，打开浏览器，收到退出信号时收尾 | `main(argv)` | config、server、opener |
+| `server/server` | 组装各模块并监听地址；返回地址和关闭函数 | `startServer(options) → {url, close()}` | app、auth、events、lan、indexer、storage |
+| `server/config` | 合并默认值、配置文件、命令行；校验；把三个目录解析成绝对路径 | `loadConfig(argv, baseDir) → Config` | — |
+| `server/storage` | 状态目录的布局、名字空间、原子写 | `namespace(photoRoot)`、`readJson(file)`、`writeJsonAtomic(file, data)` | — |
+| `server/app` | Hono 路由表、静态页面、鉴权中间件、统一错误处理 | `createApp(deps) → Hono` | auth、events、lan、indexer、grouping、marks、apply、opener |
+| `server/auth` | 按来源地址区分电脑端和手机端；口令登录、Cookie 会话、输错限速 | `isHost(ctx)`、`login(pin, addr) → 是否成功`、`sessionMiddleware` | lan |
+| `server/lan` | 局域网模式的开关：按地址增减监听、口令的生成、保存、更换、地址列表、在线数 | `createLan({ listenOn, listenOff, port }) → { enable, disable, status, newPin }` | events、storage |
+| `server/events` | 服务端推送：维护连接，广播三类事件，统计在线数 | `handler(ctx)`、`broadcast(type, data)`、`clientCount()` | — |
+| `server/indexer` | 扫描与增量、后台队列（并发 4，页面请求插队）、索引持久化、进度 | `scan()`、`rescan()`、`listPhotos()`、`progress()`、`thumb(id)`、`preview(id, size)`、`originalPath(id)` | images、storage |
+| `server/images` | 用 sharp 做缩略图、两级预览、16×16 特征；用 exifreader 读拍摄信息。全项目只有这里用这两个库 | `readExif(path)`、`feature16(path)`、`makeThumb(path)`、`makePreview(path, size)` | — |
+| `server/grouping` | 纯函数：排序、会话切分、相似度、连通分量分组、相似照片 | `splitSessions(photos)`、`ncc(a, b)`、`groups(photos, threshold)`、`similar(id, photos, threshold, limit)` | — |
+| `server/marks` | 标记的读写（原子写），记下设备和时间 | `all()`、`set(ids, mark, by) → 变化的 id` | storage |
+| `server/apply` | 预览、复制保留项、移动删除项、导出清单 | `run(options) → ApplyResult` | indexer、marks |
+| `server/opener` | 调系统程序：默认看图软件、资源管理器定位、默认浏览器 | `openImage(path)`、`reveal(path)`、`openUrl(url)` | — |
+| `web/App.vue` | 根组件：加载照片、会话、组、标记；决定电脑或手机布局；顶栏计数 | 通过属性把数据交给各组件，通过事件接收操作 | 各组件、composables |
+| `web/components/PhotoGrid.vue` | 网格：会话分段、懒加载缩略图、组封面与角标、展开成员、按筛选显示 | 属性：照片、会话、组、标记、筛选；事件：打开某张 | composables |
+| `web/components/Lightbox.vue` | 大图：缩放平移、键盘与触屏手势、组内胶片条、相似照片条、标记按钮、系统入口按钮 | 属性：当前照片；事件：关闭 | composables |
+| `web/components/LanPanel.vue` | "家人一起筛"面板：二维码、地址、口令、在线数、开关、更换口令 | — | composables |
+| `web/components/ApplyDialog.vue` | 应用筛选：预览清单、确认、执行、显示结果 | 属性：是否打开；事件：关闭 | composables |
+| `web/composables/` | `useApi` 封装接口调用；`useEvents` 连服务端推送并自动重连；`useMarks` 保存标记状态并乐观更新；`usePreferences` 保存本设备的界面偏好 | `useApi()`、`useEvents(handlers)`、`useMarks(namespace)`、`usePreferences()` | — |
+
+`grouping`、`images`、`config`、`storage` 不依赖别的模块，也不读写全局状态，所以能单独测试。
+
+关键数据结构：
+
+- `Photo`（索引里的一条，存在 `index.json`）：`id`、`rel`（相对照片目录的路径）、`size`、`mtimeMs`、`width`、`height`、`orientation`、`takenAt`（带时区的 ISO 时间）、`timeSource`（`exif` 或 `mtime`）、`exif`（曝光时间、光圈、ISO）、`feature`（256 字节的 base64）。
+- 标识怎么来、什么时候失效：
+  - 照片的 `id` = 照片相对路径的 SHA-1 前 16 位。照片改名、移动或换了照片目录，`id` 就变了，旧标记对不上，视为一张新照片。路径不变但文件被替换时 `id` 不变，靠"大小 + 修改时间"发现要重新生成派生图。
+  - 名字空间 = 照片目录绝对路径的 SHA-1 前 12 位。缓存目录和标记文件名里都带它，换目录互不串。
+  - 手机的登录会话存在服务端内存里，服务重启即失效，所以要重新登录。
+- 持久化文件（都在状态目录，原子写）：
+  - `cache/<名字空间>/index.json`：`{version, photos: Photo[]}`。
+  - `cache/<名字空间>/thumbs/<id>.jpg`、`cache/<名字空间>/previews/<id>-1600.jpg`、`cache/<名字空间>/previews/<id>-3200.jpg`。
+  - `marks/<名字空间>.json`：`{version, marks: {<id>: {mark, by, at}}}`，`mark` 是 `keep` 或 `reject`。照片不在了，条目保留，照片移回来后标记恢复生效。
+  - `lan.json`：`{pin}`。
+- 配置：`photo-culler.config.json` 的形状是 `{photoRoot, outputDir, stateDir, port}`。命令行优先于配置文件，三个目录都解析成绝对路径。
+- 接口的数据类型定义在 `src/shared/types.ts`（照片、会话、进度、标记、局域网状态、执行请求和结果、事件负载），前后端共用同一份。
+- 推送事件三种：`marks`（数据是变化的 `id` 列表）、`progress`（同 `/api/progress`）、`lan`（`{enabled, online}`）。
+- 浏览器里的偏好存在各自浏览器的 localStorage，键名 `photo-culler:prefs:<名字空间>`，内容是筛选条件、灵敏度档位、缩略图宽度、是否自动跳下一张、本设备的名字。
+- `筛选清单.csv`：列固定为 `file,takenAt,mark,by`，UTF-8 带 BOM。
+
+常量（`src/shared/constants.ts`）：
+
+| 常量 | 值 | 用在哪 |
+|---|---|---|
+| 缩略图长边 | 480px，JPEG 质量 82 | `images.makeThumb` |
+| 预览长边 | 1600px（索引时生成）、3200px（按需），质量 85 | `images.makePreview` |
+| 相似度特征 | 长边 ≤ 640px 解码，灰度，16×16 面积平均 | `images.feature16` |
+| 会话间隔 | 20 分钟 | `grouping.splitSessions` |
+| 分组候选窗口 | 60 秒 | `grouping.groups` |
+| 组内跨度上限 | 300 秒 | `grouping.groups` |
+| 分组阈值 | 严格 0.92、标准 0.85、宽松 0.72 | `grouping`、页面 |
+| 后台队列并发 | 4 | `indexer` |
+| 缩略图显示宽度 | 默认 200px，可调 120–320 | 页面 |
+| 局域网口令 | 6 位数字 | `lan`、`auth` |
+| 口令限速 | 1 分钟内错 5 次，拒绝该地址 5 分钟 | `auth` |
+
+接口的错误码：400 参数不合法，401 没登录，403 只有电脑能做，404 id 不在索引内，429 输错口令过多，500 其它错误（返回 `{error}`）。
 
 ## Acceptance checks
 
@@ -306,15 +642,15 @@ mr:                   # gsw-ship 开完 MR/PR 后填链接
 
 ## Steps
 
-1. 脚手架（按第 1 节的选型）：`package.json` 与各项配置、`.gitignore`、`photo-culler.config.json`、配置加载与校验、`startServer(options)` 与只做命令行解析的 `main.ts`、Hono 服务骨架（托管 `dist/`、`/api/health`），以及 `dev` / `build` / `start` / `test` / `lint` / `check` 六个命令。
-2. 索引器与图片接口（R1、R5）：扫描与增量、EXIF、特征、缩略图和两级预览图缓存、后台队列与按需优先，以及 `/api/progress`、`/api/photos`、`/api/sessions` 和图片接口。测试用 `sharp` 生成的合成 JPG（含一张方向为 8 的）。
-3. 相似度与分组（R3）：`src/server/similarity.ts` 写成纯函数（NCC、60 秒候选、连通分量、跨度切分、相似照片查询），接 `/api/groups` 与 `/api/photos/:id/similar`。测试覆盖阈值边界、非相邻连通、跨时段不进组。
-4. 网格界面（R1、R3）：会话分段、懒加载缩略图、组封面与角标、展开成员、按标记筛选、切换灵敏度、缩略图大小。
-5. 大图预览与系统入口（R1）：预览图到原图的按需加载、缩放与平移、键盘导航、组内胶片条、相似照片条、组内保留缩放位置，以及 `O` 和 `Shift+O`。
-6. 标记（R2）：`src/server/marks.ts` 原子写且独立于缓存、`/api/marks`、网格与大图的角标和计数、快捷键、标记后自动跳下一张。
-7. 应用筛选（R4、R6）：`src/server/apply.ts` 的预览、复制、移动、导出清单，`/api/apply`，确认对话框。测试覆盖预览不写盘、复制与移动结果一致、移动可逆、非法目标被拒。
-8. 局域网模式（R9）：`--lan` 与"家人一起筛"开关、按地址增减监听、6 位口令与 Cookie 登录、输错限速、二维码与地址、按请求来源区分电脑端和手机端权限。测试用本机的局域网 IP 模拟手机来源。
-9. 实时同步与手机界面（R9）：`/api/events` 推送、标记带上设备名和时间、响应式布局、触屏手势、手机上的底部按钮栏、手机只用两级预览图、README 写明防火墙提示。
+1. 脚手架（照 Detailed design 起工程）：`package.json` 与各项配置、`.gitignore`、`photo-culler.config.json`、`config` 与 `storage`、`startServer(options)` 与只做命令行解析的 `main`、`app` 的骨架（托管 `dist/`、`/api/health`），以及 `dev` / `build` / `start` / `test` / `lint` / `check` 六个命令。
+2. 索引器与图片接口（R1、R5）：`indexer` 的扫描与增量、后台队列与按需优先，`images` 的缩略图和两级预览图，以及 `/api/progress`、`/api/photos`、`/api/sessions` 和图片接口。测试用 `sharp` 生成的合成 JPG（含一张方向为 8 的）。
+3. 相似度与分组（R3）：`grouping` 写成纯函数（排序、会话切分、NCC、60 秒候选、连通分量、跨度切分、相似照片查询），接 `/api/groups` 与 `/api/photos/:id/similar`。测试覆盖阈值边界、非相邻连通、跨时段不进组。
+4. 网格界面（R1、R3）：`PhotoGrid` 的会话分段、懒加载缩略图、组封面与角标、展开成员、按标记筛选、切换灵敏度、缩略图大小。
+5. 大图预览与系统入口（R1）：`Lightbox` 的预览图到原图按需加载、缩放与平移、键盘导航、组内胶片条、相似照片条、组内保留缩放位置；`opener` 与 `O`、`Shift+O`。
+6. 标记（R2）：`marks` 原子写且独立于缓存、`/api/marks`、`useMarks`、网格与大图的角标和计数、快捷键、标记后自动跳下一张。
+7. 应用筛选（R4、R6）：`apply` 的预览、复制、移动、导出清单，`/api/apply`，`ApplyDialog`。测试覆盖预览不写盘、复制与移动结果一致、移动可逆、非法目标被拒。
+8. 局域网模式（R9）：`--lan` 与 `LanPanel` 的开关、`lan` 按地址增减监听、`auth` 的 6 位口令与 Cookie 登录、输错限速、二维码与地址、按请求来源区分电脑端和手机端权限。测试用本机的局域网 IP 模拟手机来源。
+9. 实时同步与手机界面（R9）：`events` 与 `/api/events`、`useEvents` 自动重连、标记带上设备名和时间、响应式布局、触屏手势、手机上的底部按钮栏、手机只用两级预览图、README 写明防火墙提示。
 10. 验收与文档：`scripts/acceptance.ts` 对应 AC-4 到 AC-15、AC-17、AC-18、AC-20，`README.md` 写安装、开发与使用方式、家人一起筛、换照片目录、快捷键和两份走查清单（AC-16、AC-19）。
 
 ## Result
