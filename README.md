@@ -111,6 +111,8 @@ npm run check   # 验收：拿真实照片把整个工具过一遍，大约两�
 
 代码在 `src/` 下：`server/` 是接口和图片处理，`web/` 是页面（Vue 3），`shared/` 是前后端共用的类型和常量。`test/` 是自动测试，`scripts/acceptance.ts` 是验收脚本。
 
+工具为什么做成这样、每条验收项是什么，写在设计计划 [doc/plans/records/20261205_photo_culler.md](doc/plans/records/20261205_photo_culler.md) 里。
+
 **照片永远不进 GitHub。** `.gitignore` 已经排除了照片、缓存、筛选结果、打包产物和依赖。
 
 ## 走查清单
