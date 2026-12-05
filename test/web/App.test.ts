@@ -1,7 +1,16 @@
 // @vitest-environment happy-dom
 import { flushPromises, mount, type DOMWrapper, type VueWrapper } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { LanStatus, Mark, Marks, PhotoDto, Progress, Session } from '../../src/shared/types';
+import type {
+  LanStatus,
+  Mark,
+  Marks,
+  PhotoDto,
+  Progress,
+  ProjectList,
+  ProjectSummary,
+  Session,
+} from '../../src/shared/types';
 import App from '../../src/web/App.vue';
 
 /** 假的服务端推送连接：记下每种事件挂了哪些处理函数 */
@@ -59,6 +68,22 @@ const GROUPS: Record<string, string[][]> = {
   ],
 };
 const DONE: Progress = { total: 0, indexed: 0, thumbs: 0, previews: 0, failed: 0, done: true };
+const AT = '2026-12-05T12:00:00.000Z';
+const summary = (over: Partial<ProjectSummary>): ProjectSummary => ({
+  id: 'a1',
+  name: '辰山植物园',
+  photoRoot: 'D:\\照片\\辰山植物园',
+  outputDir: 'D:\\筛选结果',
+  createdAt: AT,
+  lastOpenedAt: AT,
+  missing: false,
+  total: 12,
+  keep: 0,
+  reject: 0,
+  ...over,
+});
+const projectOf = (list: ProjectList) =>
+  list.projects.find((project) => project.id === list.active) ?? null;
 
 /** 假的服务器：页面请求什么，就按地址应答什么 */
 const server = {
@@ -70,6 +95,9 @@ const server = {
   sessions: [] as Session[],
   progress: DONE,
   lan: { enabled: false, addresses: [], online: 1 } as LanStatus,
+  projects: { active: 'a1', projects: [] } as ProjectList,
+  /** 不为空时，切换工程的接口用它当原因拒绝 */
+  refuseSwitch: '',
 };
 
 interface Call {
@@ -112,6 +140,14 @@ beforeEach(() => {
   ];
   server.progress = DONE;
   server.lan = { enabled: false, addresses: [], online: 1 };
+  server.projects = {
+    active: 'a1',
+    projects: [
+      summary({ id: 'a1', name: '辰山植物园' }),
+      summary({ id: 'b1', name: '2027 元旦', photoRoot: 'D:\\照片\\2027 元旦' }),
+    ],
+  };
+  server.refuseSwitch = '';
 
   Object.defineProperty(window, 'matchMedia', {
     configurable: true,
@@ -151,7 +187,26 @@ beforeEach(() => {
             namespace: NAMESPACE,
             isHost: server.isHost,
             lan: { enabled: server.lan.enabled },
+            project: projectOf(server.projects),
           });
+        case '/api/projects': {
+          if (method === 'POST') {
+            // 新建：加进列表并切过去
+            const { photoRoot } = body as { photoRoot: string };
+            const created = summary({
+              id: 'n1',
+              name: photoRoot.split('\\').pop() ?? photoRoot,
+              photoRoot,
+            });
+            server.projects = {
+              active: 'n1',
+              projects: [...server.projects.projects, created],
+            };
+          }
+          return json(200, server.projects);
+        }
+        case '/api/pick-folder':
+          return json(200, { path: null });
         case '/api/photos':
           return json(200, server.photos);
         case '/api/sessions':
@@ -209,11 +264,28 @@ beforeEach(() => {
             errors: [],
           });
         }
-        default:
+        default: {
+          const opened = /^\/api\/projects\/([^/]+)\/open$/.exec(pathname);
+          if (opened) {
+            if (server.refuseSwitch) {
+              return json(400, { error: server.refuseSwitch });
+            }
+            server.projects = { ...server.projects, active: opened[1] };
+            return json(200, server.projects);
+          }
+          const forgotten = /^\/api\/projects\/([^/]+)\/forget$/.exec(pathname);
+          if (forgotten) {
+            const projects = server.projects.projects.filter(
+              (project) => project.id !== forgotten[1],
+            );
+            server.projects = { ...server.projects, projects };
+            return json(200, server.projects);
+          }
           if (/^\/api\/photos\/[^/]+\/similar$/.test(pathname)) {
             return json(200, []);
           }
           return json(404, { error: '没有这个接口' });
+        }
       }
     }),
   );
@@ -600,5 +672,114 @@ describe('App 电脑和手机', () => {
     key('p');
     await flushPromises();
     expect(wrapper!.find('.toast').text()).toContain('连不上服务');
+  });
+});
+
+describe('App 工程', () => {
+  const trigger = () => wrapper!.find('button.trigger');
+  const openList = async () => {
+    await trigger().trigger('click');
+  };
+  /** 测试环境里 location.reload 本来不存在：装一个假的，看页面有没有整页刷新 */
+  const reload = () => {
+    const fn = vi.fn();
+    Object.defineProperty(window.location, 'reload', { configurable: true, value: fn });
+    return fn;
+  };
+
+  it('电脑顶栏最左边是工程切换器，上面是当前工程的名字', async () => {
+    const page = await setup();
+    const first = page.find('header.topbar').element.firstElementChild!;
+    expect(first.classList.contains('switcher')).toBe(true);
+    expect(trigger().text()).toContain('辰山植物园');
+    // 列表平时收着
+    expect(page.find('[role="dialog"][aria-label="工程"]').exists()).toBe(false);
+  });
+
+  it('切换工程：请服务器切过去，收到 project 事件整页刷新', async () => {
+    const refresh = reload();
+    const page = await setup();
+    await openList();
+    await page.findAll('button.pick')[1]!.trigger('click');
+    await flushPromises();
+    expect(calls.find((call) => call.path === '/api/projects/b1/open')).toBeDefined();
+    // 自己这一页也是靠推送知道切好了
+    expect(refresh).not.toHaveBeenCalled();
+    FakeEventSource.instances[0]!.emit('project', { id: 'b1', name: '2027 元旦' });
+    expect(refresh).toHaveBeenCalledOnce();
+  });
+
+  it('服务器不让切（正在整理照片）：把原因说出来，不刷新', async () => {
+    server.refuseSwitch = '正在整理照片，等它做完再切换工程';
+    const refresh = reload();
+    const page = await setup();
+    await openList();
+    await page.findAll('button.pick')[1]!.trigger('click');
+    await flushPromises();
+    expect(page.find('.toast').text()).toBe('正在整理照片，等它做完再切换工程');
+    expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it('没有打开的工程：列表直接展开，一句提示，没有照片', async () => {
+    server.projects = {
+      active: null,
+      projects: [summary({ id: 'c1', name: '2026 国庆', missing: true })],
+    };
+    const page = await setup();
+    expect(page.find('[role="dialog"][aria-label="工程"]').exists()).toBe(true);
+    expect(page.text()).toContain('打开一个工程，或者新建一个');
+    expect(page.find('.photo-grid').exists()).toBe(false);
+    expect(page.text()).toContain('找不到文件夹');
+  });
+
+  it('手机：菜单里显示当前工程的名字，没有工程列表', async () => {
+    coarse = true;
+    server.isHost = false;
+    const page = await setup();
+    await button('菜单').trigger('click');
+    expect(page.text()).toContain('工程：辰山植物园');
+    expect(page.find('.switcher').exists()).toBe(false);
+  });
+
+  it('新建工程…：打开窗口；建好了整页刷新', async () => {
+    const refresh = reload();
+    const page = await setup();
+    await openList();
+    const create = (page.findAll('button') as DOMWrapper<Element>[]).find(
+      (item) => item.text() === '＋ 新建工程…',
+    )!;
+    await create.trigger('click');
+    const dialog = page.find('[role="dialog"][aria-label="新建工程"]');
+    expect(dialog.exists()).toBe(true);
+    expect(page.find('[role="dialog"][aria-label="工程"]').exists()).toBe(false);
+
+    await dialog.find('input[aria-label="照片文件夹"]').setValue('D:\\照片\\2027元旦');
+    await flushPromises();
+    const submit = (dialog.findAll('button') as DOMWrapper<Element>[]).find(
+      (item) => item.text() === '创建并打开',
+    )!;
+    await submit.trigger('click');
+    await flushPromises();
+    expect(
+      calls.find((call) => call.path === '/api/projects' && call.method === 'POST')?.body,
+    ).toEqual({ photoRoot: 'D:\\照片\\2027元旦' });
+    // 建好了就整页刷新，进到新工程
+    expect(refresh).toHaveBeenCalledOnce();
+  });
+
+  it('从列表移除：确认之后请服务器移除，列表跟着变', async () => {
+    vi.stubGlobal(
+      'confirm',
+      vi.fn(() => true),
+    );
+    const page = await setup();
+    await openList();
+    const remove = (page.findAll('button.remove') as DOMWrapper<Element>[]).find(
+      (item) => item.text() === '从列表移除',
+    )!;
+    await remove.trigger('click');
+    await flushPromises();
+    expect(calls.find((call) => call.path === '/api/projects/b1/forget')).toBeDefined();
+    expect(page.findAll('li.project')).toHaveLength(1);
   });
 });

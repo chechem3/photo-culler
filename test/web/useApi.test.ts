@@ -50,6 +50,12 @@ describe('useApi', () => {
     await api.open('a');
     await api.reveal('a');
     await api.rescan();
+    await api.projects();
+    await api.createProject('D:/照片/2027', 'D:/照片/结果');
+    await api.createProject('D:/照片/2028');
+    await api.openProject('abc123');
+    await api.forgetProject('abc123');
+    await api.pickFolder();
 
     expect(calls.map((call) => `${call.method} ${call.url}`)).toEqual([
       'GET /api/health',
@@ -68,6 +74,12 @@ describe('useApi', () => {
       'POST /api/open/a',
       'POST /api/reveal/a',
       'POST /api/rescan',
+      'GET /api/projects',
+      'POST /api/projects',
+      'POST /api/projects',
+      'POST /api/projects/abc123/open',
+      'POST /api/projects/abc123/forget',
+      'POST /api/pick-folder',
     ]);
     // 看请求体：同一路径可能有 GET 和 POST 两种调用，只看 POST 的
     const bodies = (url: string) =>
@@ -79,6 +91,11 @@ describe('useApi', () => {
     expect(bodies('/api/lan')).toEqual([{ enabled: true }, { newPin: true }]);
     expect(bodies('/api/lan/login')).toEqual([{ pin: '123456' }]);
     expect(bodies('/api/apply')).toEqual([{ dryRun: false }]);
+    // 新建工程：改了筛选结果的位置才带上它
+    expect(bodies('/api/projects')).toEqual([
+      { photoRoot: 'D:/照片/2027', outputDir: 'D:/照片/结果' },
+      { photoRoot: 'D:/照片/2028' },
+    ]);
   });
 
   it('把接口返回的数据交出来', async () => {

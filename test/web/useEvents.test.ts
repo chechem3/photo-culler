@@ -36,12 +36,18 @@ afterEach(() => {
 });
 
 describe('useEvents', () => {
-  it('连的是 /api/events，三种事件各交各的处理函数', () => {
-    const seen = { marks: [] as string[][], progress: [] as number[], lan: [] as number[] };
+  it('连的是 /api/events，四种事件各交各的处理函数', () => {
+    const seen = {
+      marks: [] as string[][],
+      progress: [] as number[],
+      lan: [] as number[],
+      project: [] as string[],
+    };
     const events = useEvents({
       marks: (ids) => seen.marks.push(ids),
       progress: (progress) => seen.progress.push(progress.thumbs),
       lan: (data) => seen.lan.push(data.online),
+      project: (data) => seen.project.push(data.name),
     });
     events.connect();
     const source = FakeEventSource.instances[0]!;
@@ -57,7 +63,8 @@ describe('useEvents', () => {
       done: false,
     });
     source.emit('lan', { enabled: true, online: 2 });
-    expect(seen).toEqual({ marks: [['a', 'b']], progress: [3], lan: [2] });
+    source.emit('project', { id: 'abc123', name: '2027 元旦' });
+    expect(seen).toEqual({ marks: [['a', 'b']], progress: [3], lan: [2], project: ['2027 元旦'] });
     expect(events.state.online).toBe(2);
   });
 
