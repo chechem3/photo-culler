@@ -14,7 +14,8 @@ import type { Hono } from 'hono';
 import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createApp, defaultStaticDir } from '../src/server/app';
 import { createIndexer, type Indexer } from '../src/server/indexer';
-import { photoId } from '../src/server/storage';
+import { createMarks, type MarkStore } from '../src/server/marks';
+import { pathsFor, photoId } from '../src/server/storage';
 import { expectedTakenAt, makeJpeg, settled, wallClock } from './fixtures';
 
 let dist: string;
@@ -41,7 +42,11 @@ const emptyIndexer = () =>
     namespace: 'ns123',
   });
 
-const make = () => createApp({ namespace: 'ns123', staticDir: dist, indexer: emptyIndexer() });
+/** 同上，一个空的标记存储 */
+const emptyMarks = () => createMarks({ stateDir: path.join(dist, 'no-state'), namespace: 'ns123' });
+
+const make = () =>
+  createApp({ namespace: 'ns123', staticDir: dist, indexer: emptyIndexer(), marks: emptyMarks() });
 
 describe('健康检查', () => {
   it('返回名字空间、是否电脑端、局域网是否开启', async () => {
@@ -100,6 +105,7 @@ describe('托管打包后的页面', () => {
       namespace: 'ns123',
       staticDir: path.join(dist, 'missing'),
       indexer: emptyIndexer(),
+      marks: emptyMarks(),
     }).request('/');
     expect(res.status).toBe(503);
     expect(await res.text()).toMatch(/npm run build/);
@@ -124,6 +130,7 @@ describe('接口的兜底', () => {
       namespace: 'ns123',
       staticDir: dist,
       indexer: emptyIndexer(),
+      marks: emptyMarks(),
       debugError: true,
     });
     const res = await app.request('/api/__boom');
@@ -138,7 +145,9 @@ let photos: string;
 let state: string;
 let cache: string;
 let indexer: Indexer;
+let marks: MarkStore;
 let photoApp: Hono;
+let marksFile: string;
 
 /** 这组照片里各个文件的名字和 id */
 const ID = {
@@ -191,10 +200,13 @@ beforeAll(async () => {
     stateDir: state,
     namespace: 'ns123',
   });
+  marks = createMarks({ stateDir: state, namespace: 'ns123' });
+  marksFile = pathsFor(state, 'ns123').marksFile;
   photoApp = createApp({
     namespace: 'ns123',
     staticDir: path.join(photos, '..', 'no-dist'),
     indexer,
+    marks,
   });
   await indexer.scan();
   await settled(indexer);
@@ -379,5 +391,98 @@ describe('图片接口', () => {
     }
     const res = await photoApp.request(`/img/original/${ID.a}/../../package.json`);
     expect(res.status).toBe(404);
+  });
+});
+
+describe('标记接口', () => {
+  /** 标记文件此刻的内容；还没有这个文件就是 undefined */
+  const saved = () => (existsSync(marksFile) ? readFileSync(marksFile, 'utf8') : undefined);
+
+  const post = (body: unknown) =>
+    photoApp.request('/api/marks', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+  beforeEach(async () => {
+    // 几条用例共用一个标记存储，每条开始前先清空
+    await post({ ids: Object.values(ID), mark: null, by: '测试' });
+  });
+
+  it('还没标过时是空的', async () => {
+    expect(await getJson('/api/marks')).toEqual({ marks: {} });
+  });
+
+  it('标了之后能读回来，带着设备名和时间', async () => {
+    const before = Date.now();
+    const res = await post({ ids: [ID.a, ID.b, ID.c], mark: 'keep', by: '我的电脑' });
+    expect(res.status).toBe(200);
+    const { marks } = (await res.json()) as {
+      marks: Record<string, { mark: string; by: string; at: string }>;
+    };
+    expect(Object.keys(marks).sort()).toEqual([ID.a, ID.b, ID.c].sort());
+    expect(marks[ID.a]).toEqual({ mark: 'keep', by: '我的电脑', at: expect.any(String) });
+    expect(Date.parse(marks[ID.a]!.at)).toBeGreaterThanOrEqual(before);
+
+    expect((await getJson('/api/marks')).marks).toEqual(marks);
+    // 存在状态目录的 marks 里，和缓存分开放
+    expect(marksFile).toBe(path.join(state, 'marks', 'ns123.json'));
+    expect(JSON.parse(saved()!)).toEqual({ version: 1, marks });
+  });
+
+  it('mark 为 null 是取消标记', async () => {
+    await post({ ids: [ID.a, ID.b], mark: 'reject', by: '手机' });
+    await post({ ids: [ID.a], mark: null, by: '手机' });
+    const { marks } = await getJson('/api/marks');
+    expect(Object.keys(marks)).toEqual([ID.b]);
+  });
+
+  it('mark 不是 keep 或 reject 时返回 400，标记文件不变', async () => {
+    await post({ ids: [ID.a], mark: 'keep', by: '电脑' });
+    const before = saved();
+    for (const mark of ['delete', '', 'KEEP', 1]) {
+      const res = await post({ ids: [ID.b], mark, by: '电脑' });
+      expect(res.status, String(mark)).toBe(400);
+      expect((await res.json()).error).toBe('参数不合法');
+    }
+    expect(saved()).toBe(before);
+  });
+
+  it('缺字段、没有照片可标、设备名为空时返回 400', async () => {
+    const before = saved();
+    // 一次最多标 1000 张
+    const tooMany = Array.from({ length: 1001 }, (_, i) => i.toString(16).padStart(16, '0'));
+    for (const body of [
+      { ids: [ID.a], by: '电脑' },
+      { mark: 'keep', by: '电脑' },
+      { ids: [], mark: 'keep', by: '电脑' },
+      { ids: ['not-an-id'], mark: 'keep', by: '电脑' },
+      { ids: [ID.a], mark: 'keep', by: '   ' },
+      { ids: [ID.a], mark: 'keep' },
+      { ids: tooMany, mark: 'keep', by: '电脑' },
+    ]) {
+      const res = await post(body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+    }
+    expect(saved()).toBe(before);
+  });
+
+  it('请求体不是 JSON 时返回 400', async () => {
+    const res = await photoApp.request('/api/marks', {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: '不是 JSON',
+    });
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toBe('参数不合法');
+  });
+
+  it('有照片不在索引内时返回 404，什么都不写', async () => {
+    const before = saved();
+    const res = await post({ ids: [ID.a, photoId('nope.jpg')], mark: 'keep', by: '电脑' });
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: '没有这张照片' });
+    expect(saved()).toBe(before);
   });
 });

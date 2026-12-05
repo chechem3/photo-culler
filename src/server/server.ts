@@ -3,6 +3,7 @@ import { serve, type ServerType } from '@hono/node-server';
 import { createApp, defaultStaticDir } from './app';
 import type { Config } from './config';
 import { createIndexer } from './indexer';
+import { createMarks } from './marks';
 import { namespace } from './storage';
 
 export interface ServerOptions {
@@ -79,6 +80,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     namespace: ns,
     staticDir: options.staticDir ?? defaultStaticDir(),
     indexer,
+    marks: createMarks({ stateDir: config.stateDir, namespace: ns }),
   });
   const fetchFn: FetchFn = (request) => app.fetch(request);
   const main = await listen(fetchFn, '127.0.0.1', config.port);

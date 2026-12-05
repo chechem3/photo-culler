@@ -1,11 +1,11 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { Config } from '../src/server/config';
 import { startServer, type RunningServer } from '../src/server/server';
-import { namespace } from '../src/server/storage';
+import { namespace, pathsFor } from '../src/server/storage';
 import { makeJpeg, wallClock } from './fixtures';
 
 let tmp: string;
@@ -143,6 +143,15 @@ describe('startServer', () => {
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
     expect(list.map((photo) => photo.rel)).toEqual(['a.jpg']);
+  });
+
+  it('标记文件坏了就拒绝启动，并指出文件在哪，不悄悄清空', async () => {
+    const file = pathsFor(path.join(tmp, 'state'), namespace(path.join(tmp, 'photos'))).marksFile;
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, '{"version": 1, "marks": {');
+    await expect(start()).rejects.toThrow(file);
+    // 文件原样保留，等这个人自己处理
+    expect(readFileSync(file, 'utf8')).toBe('{"version": 1, "marks": {');
   });
 
   it('不依赖当前工作目录', async () => {

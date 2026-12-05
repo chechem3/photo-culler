@@ -11,12 +11,14 @@ import { DEFAULT_THRESHOLD_NAME, GROUP_THRESHOLDS, type PreviewSize } from '../s
 import type { Health, PhotoDto } from '../shared/types';
 import { groups, similar, splitSessions, type GroupPhoto } from './grouping';
 import type { IndexedPhoto, Indexer } from './indexer';
+import type { MarkStore } from './marks';
 
 export interface AppDeps {
   namespace: string;
   /** 打包后的页面目录（绝对路径） */
   staticDir: string;
   indexer: Indexer;
+  marks: MarkStore;
   /** 只给测试用：加一个必然出错的接口，验证出错时的返回 */
   debugError?: boolean;
 }
@@ -113,6 +115,23 @@ const previewQuery = z.object({
     .optional(),
 });
 
+/** 一次最多标这么多张，免得一个请求写出一个过大的文件 */
+const MAX_MARK_BATCH = 1000;
+const MAX_DEVICE_NAME = 40;
+
+const marksBody = z.object({
+  ids: z
+    .array(z.string().regex(ID_PATTERN, { error: 'ids 里应该是照片的 id' }))
+    .min(1, { error: '至少要标一张照片' })
+    .max(MAX_MARK_BATCH, { error: `一次最多标 ${MAX_MARK_BATCH} 张` }),
+  mark: z.enum(['keep', 'reject'], { error: 'mark 只能是 keep、reject 或 null' }).nullable(),
+  by: z
+    .string()
+    .trim()
+    .min(1, { error: 'by（设备名）不能为空' })
+    .max(MAX_DEVICE_NAME, { error: `by（设备名）最多 ${MAX_DEVICE_NAME} 个字` }),
+});
+
 /** 参数校验没通过：400，并说明是哪个参数 */
 function badRequest(c: Context, error: { issues: { message: string }[] }): Response {
   return c.json({ error: '参数不合法', issues: error.issues.map((issue) => issue.message) }, 400);
@@ -205,6 +224,25 @@ export function createApp(deps: AppDeps): Hono {
       const { threshold = GROUP_THRESHOLDS[DEFAULT_THRESHOLD_NAME], limit = 8 } =
         c.req.valid('query');
       return c.json(similar(id, forGrouping(), threshold, limit));
+    },
+  );
+
+  app.get('/api/marks', (c) => c.json({ marks: deps.marks.all() }));
+
+  app.post(
+    '/api/marks',
+    zValidator('json', marksBody, (result, c) => {
+      if (!result.success) {
+        return badRequest(c, result.error);
+      }
+    }),
+    async (c) => {
+      const { ids, mark, by } = c.req.valid('json');
+      if (!ids.every(hasPhoto)) {
+        return noSuchPhoto(c);
+      }
+      await deps.marks.set(ids, mark, by);
+      return c.json({ marks: deps.marks.all() });
     },
   );
 
