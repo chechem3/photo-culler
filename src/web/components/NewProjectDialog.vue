@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { ProjectList } from '../../shared/types';
 import { ApiError, useApi } from '../composables/useApi';
 
@@ -70,6 +70,11 @@ const existing = computed(() => {
 });
 const blank = computed(() => trimmedRoot() === '');
 const canCreate = computed(() => !blank.value && !existing.value && !busy.value);
+
+// 路径改了，服务器上次说的原因（文件夹不存在、筛选结果在照片文件夹里面……）就不成立了
+watch([photoRoot, customOutput], () => {
+  error.value = '';
+});
 
 async function pick(): Promise<void> {
   if (busy.value) {

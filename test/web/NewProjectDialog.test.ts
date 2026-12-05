@@ -117,6 +117,9 @@ describe('NewProjectDialog', () => {
     await create();
     expect(wrapper!.find('[role="alert"]').text()).toBe('文件夹不存在或不是文件夹：D:\\不存在');
     expect(wrapper!.emitted('created')).toBeUndefined();
+    // 改了路径，上次的那句话就不成立了：当场收掉
+    await fill('D:\\照片\\2027元旦');
+    expect(wrapper!.find('[role="alert"]').exists()).toBe(false);
   });
 
   it('这个文件夹已经是工程了：一填进去就当场说出来，不用等到点创建', async () => {
