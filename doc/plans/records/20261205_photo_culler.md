@@ -1,14 +1,14 @@
 ---
 title: 照片筛选器
 summary: 本地网页应用：电脑上用网格和大图（可缩放到 100%）预览照片，键盘标记保留/删除，连续拍摄的相似照片自动归组；家人可用手机通过局域网一起标记并实时同步，手机上能一键打开原图；结果落成"保留""待删除"文件夹
-status: Locked
+status: Done
 class: L
 type:
 language: zh
 packages: [src/server, src/web, src/shared, test, scripts]
 requirements: [R1, R2, R3, R4, R5, R6, R7, R8, R9]
 tracker: pending
-mr:                   # gsw-ship 开完 MR/PR 后填链接
+mr: https://github.com/chechem3/photo-culler/pull/1
 ---
 
 ## Why
@@ -675,3 +675,5 @@ photo-culler/
 12. 改名（2026-12-05）：页面上的名字、浏览器标签页的标题、启动时打印的提示、端口被占时的提示、README 的标题、`package.json` 的描述，统一成"照片筛选器"；测试和验收脚本里核对页面的字符串跟着改。
 
 ## Result
+
+PR #1（https://github.com/chechem3/photo-culler/pull/1），2026-12-05 合并。验收：AC-1–AC-15、AC-17、AC-18、AC-20 自动检查全过（348 个测试、`npm run check` 15 项、lint/build 通过）；AC-16、AC-19 需求人手工走查通过；AC-21 组件测试加真机确认通过。照片目录前后一个字节未变。
