@@ -1,17 +1,17 @@
 import type { AddressInfo } from 'node:net';
 import { networkInterfaces } from 'node:os';
+import path from 'node:path';
 import { serve, type Http2Bindings, type HttpBindings, type ServerType } from '@hono/node-server';
-import type { LanAddress, LanStatus } from '../shared/types';
-import { createApply } from './apply';
+import type { LanAddress, LanStatus, Project } from '../shared/types';
 import { createApp, defaultStaticDir } from './app';
 import { createAuth, isHost } from './auth';
 import type { Config } from './config';
 import { createEvents } from './events';
-import { createIndexer } from './indexer';
 import { createLan } from './lan';
-import { createMarks } from './marks';
 import { opener } from './opener';
-import { namespace } from './storage';
+import { createProjects } from './projects';
+import { isInside, normalizeAbsPath } from './storage';
+import { createApplyState, createWorkspace } from './workspace';
 
 export interface ServerOptions {
   config: Config;
@@ -81,18 +81,41 @@ function closeServer(server: ServerType): Promise<void> {
  * 实际地址在返回值的 url 里。打包成独立应用时也从这个函数启动。
  * 默认只有本机能访问；打开"家人一起筛"后，才在每个局域网地址上加监听。
  */
+/** 两个路径指的是不是同一个地方（Windows 不分大小写） */
+const samePlace = (a: string, b: string): boolean => normalizeAbsPath(a) === normalizeAbsPath(b);
+
 export async function startServer(options: ServerOptions): Promise<RunningServer> {
   const { config } = options;
-  const ns = namespace(config.photoRoot);
   const events = createEvents();
-  const indexer = createIndexer({
-    photoRoot: config.photoRoot,
-    excludedDirs: [config.outputDir, config.stateDir],
+  const applyState = createApplyState();
+  const workspace = createWorkspace({
     stateDir: config.stateDir,
-    namespace: ns,
-    onProgress: (progress) => events.broadcast('progress', progress),
+    events,
+    applyRunning: applyState.running,
   });
-  const marks = createMarks({ stateDir: config.stateDir, namespace: ns });
+  // 命令行给了 --out：这一次运行里，启动时打开的那个工程把筛选结果放到这里，不写进列表
+  const runOutput = config.cliOut !== undefined ? path.resolve(config.cliOut) : undefined;
+  let runOutputFor: string | undefined;
+  const projects = createProjects({
+    stateDir: config.stateDir,
+    activate: async (project: Project) => {
+      let target = project;
+      if (
+        runOutput !== undefined &&
+        project.id === (runOutputFor ??= project.id) &&
+        project.outputDir !== runOutput
+      ) {
+        // 配置那一关只拿配置里的照片目录比过；这个工程的文件夹可能是别的，所以这里再比一次
+        if (isInside(project.photoRoot, runOutput) || samePlace(project.photoRoot, runOutput)) {
+          throw new Error(`输出目录不能在照片目录里面（原图只读）：${runOutput}`);
+        }
+        target = { ...project, outputDir: runOutput };
+      }
+      await workspace.open(target);
+    },
+  });
+  // 定好打开哪个工程（第一次运行时把配置里的照片目录变成第一个工程），然后在 workspace 里打开它
+  await projects.startup(config);
   // 接口要等应用建好才有；局域网监听只会在这之后才开始
   let fetchFn: FetchFn = () => {
     throw new Error('服务还没有准备好');
@@ -139,32 +162,21 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   const auth = createAuth({ checkPin: lan.checkPin });
 
   const app = createApp({
-    namespace: ns,
     staticDir: options.staticDir ?? defaultStaticDir(),
-    indexer,
-    marks,
-    apply: createApply({
-      indexer,
-      marks,
-      photoRoot: config.photoRoot,
-      outputDir: config.outputDir,
-    }),
+    workspace,
+    projects,
     opener,
     isHost,
     lan,
     auth,
     events,
+    applyState,
   });
   // 连接信息（请求来自哪个地址）要一路传下去，isHost 靠它区分电脑本机和手机
   fetchFn = (request, bindings) => app.fetch(request, bindings);
   const main = await listen(fetchFn, '127.0.0.1', config.port);
   lanPort = main.port;
   const servers: ServerType[] = [main.server];
-
-  // 先把服务开起来再扫描照片：页面一打开就能用，索引和缩略图在后台补齐
-  void indexer.scan().catch((error: Error) => {
-    console.error(`扫描照片目录出错：${error.message}`);
-  });
 
   if (config.lan) {
     // 开不起来也不耽误本机使用，说一声就行
@@ -176,7 +188,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   return {
     url: `http://127.0.0.1:${main.port}/`,
     port: main.port,
-    namespace: ns,
+    namespace: workspace.current()?.namespace ?? '',
     lan: () => lan.status(),
 
     async close() {
@@ -184,7 +196,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       for (const server of servers.splice(0)) {
         await closeServer(server);
       }
-      await indexer.close();
+      await workspace.close();
     },
   };
 }

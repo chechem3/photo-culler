@@ -13,6 +13,8 @@ export interface Events {
   broadcast(type: 'marks', data: { ids: string[] }): void;
   broadcast(type: 'progress', data: Progress): void;
   broadcast(type: 'lan', data: { enabled: boolean; online: number }): void;
+  /** 电脑切换了工程：所有页面整页刷新成新工程 */
+  broadcast(type: 'project', data: { id: string; name: string }): void;
   /** 在线的设备数：按来源地址去重 */
   clientCount(): number;
   /** 在线数变化时调用 */

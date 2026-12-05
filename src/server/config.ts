@@ -1,7 +1,8 @@
+import { existsSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_PORT } from '../shared/constants';
+import { DEFAULT_PORT, PROJECTS_FILE } from '../shared/constants';
 import { isInside } from './storage';
 
 export const CONFIG_FILE = 'photo-culler.config.json';
@@ -169,8 +170,10 @@ export async function loadConfig(
     throw new ConfigError(`端口要在 0 到 65535 之间，收到的是 ${port}`);
   }
 
-  const photoRootStat = await stat(photoRoot).catch(() => undefined);
-  if (!photoRootStat?.isDirectory()) {
+  // 有了工程列表以后，配置里的照片目录只在第一次运行时用（变成第一个工程）。上次的工程找不找得到
+  // 由工程列表自己判断（打开别的，或者空着），这里不再拦着不让启动
+  const projectsListed = args.root === undefined && existsSync(path.join(stateDir, PROJECTS_FILE));
+  if (!projectsListed && !(await stat(photoRoot).catch(() => undefined))?.isDirectory()) {
     throw new ConfigError(`照片目录不存在或不是文件夹：${photoRoot}`);
   }
   if (isInside(photoRoot, outputDir) || path.resolve(photoRoot) === path.resolve(outputDir)) {

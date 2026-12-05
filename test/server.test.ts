@@ -1,8 +1,17 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import type { ApplyResult } from '../src/shared/types';
 import type { Config } from '../src/server/config';
 import { startServer, type RunningServer } from '../src/server/server';
 import { namespace, pathsFor } from '../src/server/storage';
@@ -319,5 +328,388 @@ describe('startServer', () => {
     } finally {
       process.chdir(before);
     }
+  });
+});
+
+describe('工程', () => {
+  type Summary = {
+    id: string;
+    name: string;
+    photoRoot: string;
+    outputDir: string;
+    missing: boolean;
+    total: number | null;
+    keep: number;
+    reject: number;
+  };
+  type ProjectList = { active: string | null; projects: Summary[] };
+
+  const json = { 'content-type': 'application/json' };
+  const get = async <T>(server: RunningServer, route: string): Promise<T> =>
+    (await (await fetch(`${server.url}api${route}`)).json()) as T;
+  const list = (server: RunningServer) => get<ProjectList>(server, '/projects');
+  const post = (server: RunningServer, route: string, body?: unknown) =>
+    fetch(`${server.url}api${route}`, {
+      method: 'POST',
+      headers: body === undefined ? undefined : json,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  const stop = async (server: RunningServer) => {
+    await server.close();
+    running.pop();
+  };
+  const byName = (projects: ProjectList, name: string): Summary => {
+    const found = projects.projects.find((project) => project.name === name);
+    expect(found, `列表里应该有「${name}」`).toBeDefined();
+    return found!;
+  };
+
+  /** 在临时目录里造一个照片文件夹，放 count 张照片 */
+  async function makeFolder(name: string, count = 2): Promise<string> {
+    const dir = path.join(tmp, name);
+    mkdirSync(dir, { recursive: true });
+    const jpeg = await makeJpeg({
+      width: 320,
+      height: 200,
+      takenAt: wallClock(0),
+      offset: '+08:00',
+    });
+    for (let i = 0; i < count; i++) {
+      writeFileSync(path.join(dir, `${i}.jpg`), jpeg);
+    }
+    return dir;
+  }
+
+  /** 等照片列表凑够 count 张 */
+  async function untilCount(server: RunningServer, count: number) {
+    let photos: { id: string; rel: string }[] = [];
+    for (let i = 0; i < 200 && photos.length < count; i++) {
+      photos = await get<typeof photos>(server, '/photos');
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(photos).toHaveLength(count);
+    return photos;
+  }
+
+  /** 等后台处理（特征、缩略图、预览图）做完。Windows 上文件被读着的时候文件夹改不了名 */
+  async function untilDone(server: RunningServer): Promise<void> {
+    for (let i = 0; i < 800; i++) {
+      if ((await get<{ done: boolean }>(server, '/progress')).done) {
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    throw new Error('后台处理没有做完');
+  }
+
+  it('AC-P1 第一次运行：配置里的照片目录变成第一个工程，照片、标记、应用筛选照常可用', async () => {
+    writeFileSync(
+      path.join(tmp, 'photos', 'a.jpg'),
+      await makeJpeg({ width: 320, height: 200, takenAt: wallClock(0), offset: '+08:00' }),
+    );
+    const server = await start();
+    const projects = await list(server);
+    expect(projects.projects).toHaveLength(1);
+    expect(projects.projects[0]).toMatchObject({
+      name: 'photos',
+      photoRoot: path.join(tmp, 'photos'),
+      outputDir: path.join(tmp, 'out'),
+      missing: false,
+    });
+    expect(projects.active).toBe(projects.projects[0]!.id);
+    expect((await get<{ project: unknown }>(server, '/health')).project).toEqual({
+      id: projects.active,
+      name: 'photos',
+    });
+    const photos = await untilCount(server, 1);
+    const marked = await post(server, '/marks', {
+      ids: [photos[0]!.id],
+      mark: 'keep',
+      by: '我的电脑',
+    });
+    expect(marked.status).toBe(200);
+    const preview = await post(server, '/apply', { dryRun: true });
+    expect(preview.status).toBe(200);
+    expect(((await preview.json()) as ApplyResult).plan).toHaveLength(1);
+    // 列表里的张数和标记数是活数据，和页面顶栏对得上
+    expect((await list(server)).projects[0]).toMatchObject({ total: 1, keep: 1, reject: 0 });
+  });
+
+  it('AC-P2 新建工程并切过去：照片和标记各是各的；筛选结果按时间戳规则放在旁边，还没建出来', async () => {
+    const a = await makeFolder('A', 3);
+    const b = await makeFolder('B', 2);
+    const server = await start();
+
+    const created = await post(server, '/projects', { photoRoot: a });
+    expect(created.status).toBe(200);
+    const afterA = (await created.json()) as ProjectList;
+    const pa = byName(afterA, 'A');
+    expect(afterA.active).toBe(pa.id);
+    expect(path.dirname(pa.outputDir)).toBe(tmp);
+    expect(path.basename(pa.outputDir)).toMatch(/^\d{8}-\d{4} A 筛选结果$/);
+    expect(existsSync(pa.outputDir)).toBe(false);
+    const photosA = await untilCount(server, 3);
+    expect(
+      (await post(server, '/marks', { ids: [photosA[0]!.id], mark: 'keep', by: '我的电脑' }))
+        .status,
+    ).toBe(200);
+
+    const createdB = await post(server, '/projects', { photoRoot: b });
+    expect(((await createdB.json()) as ProjectList).active).toBe(
+      byName(await list(server), 'B').id,
+    );
+    // 现在是 B 的 2 张（A 有 3 张）。照片 id 按目录内的相对路径算，两个工程里同名的照片 id 一样，
+    // 所以这里看张数
+    await untilCount(server, 2);
+    expect(await get(server, '/photos')).toHaveLength(2);
+    // B 里看不到 A 的标记
+    expect(await get(server, '/marks')).toEqual({ marks: {} });
+
+    // 切回 A：标记还在
+    const back = await post(server, `/projects/${pa.id}/open`);
+    expect(back.status).toBe(200);
+    expect(((await back.json()) as ProjectList).active).toBe(pa.id);
+    const marksA = await get<{ marks: Record<string, { mark: string }> }>(server, '/marks');
+    expect(marksA.marks[photosA[0]!.id]?.mark).toBe('keep');
+  });
+
+  it('AC-P3 不让建的情况都是 400 并说明原因，列表不变', async () => {
+    const a = await makeFolder('A');
+    const c = await makeFolder('C', 0);
+    const server = await start();
+    await post(server, '/projects', { photoRoot: a });
+    await untilCount(server, 2);
+    const before = await list(server);
+
+    const cases: [string, unknown][] = [
+      ['同一个文件夹再建一次', { photoRoot: a }],
+      ['文件夹不存在', { photoRoot: path.join(tmp, '不存在') }],
+      ['筛选结果在照片文件夹里面', { photoRoot: c, outputDir: path.join(c, '结果') }],
+      // tmp 里面放着状态目录 state
+      ['状态目录在照片文件夹里面', { photoRoot: tmp }],
+    ];
+    for (const [label, body] of cases) {
+      const res = await post(server, '/projects', body);
+      expect(res.status, label).toBe(400);
+      const { error } = (await res.json()) as { error: string };
+      expect(error.length, label).toBeGreaterThan(0);
+    }
+    expect(await list(server)).toEqual(before);
+  });
+
+  it('AC-P4 切换工程：照片和标记跟着换，另一个连着推送的客户端 1 秒内收到 project 事件；重启后打开的是最后切换到的', async () => {
+    const a = await makeFolder('A', 1);
+    const b = await makeFolder('B', 1);
+    const server = await start();
+    await post(server, '/projects', { photoRoot: a });
+    const photosA = await untilCount(server, 1);
+    await post(server, '/marks', { ids: [photosA[0]!.id], mark: 'keep', by: '我的电脑' });
+    const both = (await (await post(server, '/projects', { photoRoot: b })).json()) as ProjectList;
+    const pa = byName(both, 'A');
+
+    const other = (await fetch(`${server.url}api/events`)).body!.getReader();
+    await readUntil(other, 'event: hello');
+    const started = Date.now();
+    const switched = await post(server, `/projects/${pa.id}/open`);
+    expect(switched.status).toBe(200);
+    const text = await readUntil(other, 'event: project');
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(text).toContain(pa.id);
+    await other.cancel();
+
+    const photos = await untilCount(server, 1);
+    expect(photos[0]!.id).toBe(photosA[0]!.id);
+    expect(await get(server, '/marks')).toMatchObject({
+      marks: { [photosA[0]!.id]: { mark: 'keep' } },
+    });
+    expect(await get<{ project: unknown }>(server, '/health')).toMatchObject({
+      project: { id: pa.id, name: 'A' },
+    });
+
+    await stop(server);
+    const second = await start();
+    expect((await list(second)).active).toBe(pa.id);
+    expect((await untilCount(second, 1))[0]!.id).toBe(photosA[0]!.id);
+  });
+
+  it('AC-P5 移除工程：只是不再显示，照片、标记、筛选结果都原样留着；当前工程和最后一个工程移不掉', async () => {
+    const a = await makeFolder('A');
+    await makeFolder('B');
+    await makeFolder('C');
+    const server = await start();
+    const names = ['A', 'B', 'C'];
+    for (const name of names) {
+      await post(server, '/projects', { photoRoot: path.join(tmp, name) });
+    }
+    const all = await list(server);
+    const pa = byName(all, 'A');
+    const pc = byName(all, 'C');
+    expect(all.active).toBe(pc.id);
+
+    // 给 A 标一张、造一个它的筛选结果文件夹（当作应用筛选建过的）
+    await post(server, `/projects/${pa.id}/open`);
+    const photosA = await untilCount(server, 2);
+    await post(server, '/marks', { ids: [photosA[0]!.id], mark: 'keep', by: '我的电脑' });
+    const marksFile = pathsFor(path.join(tmp, 'state'), namespace(pa.photoRoot)).marksFile;
+    const marksBefore = readFileSync(marksFile, 'utf8');
+    const keptDir = path.join(pa.outputDir, '保留');
+    mkdirSync(keptDir, { recursive: true });
+    writeFileSync(path.join(keptDir, '0.jpg'), 'x');
+    await post(server, `/projects/${pc.id}/open`);
+
+    // A 不是当前工程：移除
+    const forgot = await post(server, `/projects/${pa.id}/forget`);
+    expect(forgot.status).toBe(200);
+    expect(((await forgot.json()) as ProjectList).projects.map((project) => project.name)).toEqual([
+      'photos',
+      'B',
+      'C',
+    ]);
+    expect(existsSync(path.join(a, '0.jpg'))).toBe(true);
+    expect(existsSync(marksFile)).toBe(true);
+    expect(readFileSync(marksFile, 'utf8')).toBe(marksBefore);
+    expect(existsSync(path.join(keptDir, '0.jpg'))).toBe(true);
+
+    // 当前打开的工程移不掉
+    expect((await post(server, `/projects/${pc.id}/forget`)).status).toBe(400);
+    // 移到只剩它一个：再移还是 400
+    for (const project of (await list(server)).projects) {
+      if (project.id !== pc.id) {
+        expect((await post(server, `/projects/${project.id}/forget`)).status).toBe(200);
+      }
+    }
+    expect((await list(server)).projects).toHaveLength(1);
+    const last = await post(server, `/projects/${pc.id}/forget`);
+    expect(last.status).toBe(400);
+    expect(((await last.json()) as { error: string }).error).toContain('至少');
+  });
+
+  it('AC-P6 找不到文件夹：别的工程标出来、切不过去；当前工程的文件夹没了，重启后打开第一个找得到的，都没有就空着', async () => {
+    const a = await makeFolder('A');
+    const b = await makeFolder('B');
+    const server = await start();
+    await post(server, '/projects', { photoRoot: a });
+    await post(server, '/projects', { photoRoot: b });
+    const all = await list(server);
+    const pa = byName(all, 'A');
+    const pb = byName(all, 'B');
+    const configProject = byName(all, 'photos');
+    expect(all.active).toBe(pb.id);
+    await untilDone(server);
+
+    // A 不是当前工程：把它的文件夹改名
+    renameSync(a, `${a}-moved`);
+    const missing = await list(server);
+    expect(missing.projects.find((project) => project.id === pa.id)).toMatchObject({
+      missing: true,
+      total: null,
+    });
+    expect(missing.active).toBe(pb.id);
+    expect((await post(server, `/projects/${pa.id}/open`)).status).toBe(400);
+    expect((await list(server)).active).toBe(pb.id);
+
+    // 当前工程 B 的文件夹也没了：重启后打开列表里第一个找得到的
+    await untilDone(server);
+    renameSync(b, `${b}-moved`);
+    await stop(server);
+    const second = await start();
+    expect((await list(second)).active).toBe(configProject.id);
+
+    // 都找不到：空着，照片相关的接口都返回空
+    renameSync(path.join(tmp, 'photos'), path.join(tmp, 'photos-moved'));
+    await stop(second);
+    const third = await start();
+    const empty = await list(third);
+    expect(empty.active).toBeNull();
+    expect(empty.projects.every((project) => project.missing)).toBe(true);
+    expect(await get(third, '/health')).toMatchObject({ project: null });
+    expect(await get(third, '/photos')).toEqual([]);
+    expect(await get(third, '/sessions')).toEqual([]);
+    expect(await get(third, '/groups?threshold=0.85')).toEqual([]);
+    expect(await get(third, '/marks')).toEqual({ marks: {} });
+    expect((await fetch(`${third.url}img/thumb/${'0'.repeat(16)}`)).status).toBe(404);
+    expect((await post(third, '/apply', { dryRun: false })).status).toBe(400);
+
+    // 文件夹回来了：重启又能打开
+    renameSync(`${b}-moved`, b);
+    await stop(third);
+    const fourth = await start();
+    expect((await list(fourth)).active).toBe(pb.id);
+    await untilCount(fourth, 2);
+  });
+
+  it('AC-P7 登录了的手机也不能新建、切换、移除工程，也不能调出选文件夹的窗口', async () => {
+    const ip = lanAddress();
+    if (!ip) {
+      console.warn('本机没有局域网地址，这条用例没有跑');
+      return;
+    }
+    const a = await makeFolder('A');
+    const server = await start();
+    const on = await fetch(`${server.url}api/lan`, {
+      method: 'POST',
+      headers: json,
+      body: JSON.stringify({ enabled: true }),
+    });
+    const { pin } = (await on.json()) as { pin: string };
+    const base = `http://${ip}:${server.port}`;
+    const login = await fetch(`${base}/api/lan/login`, {
+      method: 'POST',
+      headers: json,
+      body: JSON.stringify({ pin }),
+    });
+    const cookie = login.headers.get('set-cookie')!.split(';')[0]!;
+    const before = await list(server);
+
+    const current = before.projects.find((project) => project.id === before.active)!;
+    const routes: [string, unknown][] = [
+      ['/api/projects', { photoRoot: a }],
+      [`/api/projects/${current.id}/open`, {}],
+      [`/api/projects/${current.id}/forget`, {}],
+      ['/api/pick-folder', {}],
+    ];
+    for (const [route, body] of routes) {
+      const res = await fetch(`${base}${route}`, {
+        method: 'POST',
+        headers: { ...json, cookie },
+        body: JSON.stringify(body),
+      });
+      expect(res.status, route).toBe(403);
+      expect(await res.json(), route).toEqual({ error: '只能在电脑上做这个操作' });
+    }
+    expect(await list(server)).toEqual(before);
+  });
+
+  it('AC-P9 用 --root 启动：打开或新建这个文件夹的工程；--out 只对这一次运行生效，随新建的工程一起记进去', async () => {
+    const root = await makeFolder('出行', 1);
+    const server = await start({ cliRoot: root });
+    const first = await list(server);
+    expect(first.projects.map((project) => project.name)).toEqual(['出行']);
+    expect(first.active).toBe(first.projects[0]!.id);
+    expect(path.basename(first.projects[0]!.outputDir)).toMatch(/^\d{8}-\d{4} 出行 筛选结果$/);
+    await untilCount(server, 1);
+    await stop(server);
+
+    // 工程早就有了：--out 不写进列表，但这一次运行里筛选结果放那里
+    const out = path.join(tmp, '别处');
+    const second = await start({ cliRoot: root, cliOut: out });
+    const again = await list(second);
+    expect(again.projects).toHaveLength(1);
+    expect(again.projects[0]!.outputDir).toBe(first.projects[0]!.outputDir);
+    const photos = await untilCount(second, 1);
+    await post(second, '/marks', { ids: [photos[0]!.id], mark: 'keep', by: '我的电脑' });
+    const preview = await post(second, '/apply', { dryRun: true });
+    expect(((await preview.json()) as ApplyResult).plan[0]!.to.startsWith(out)).toBe(true);
+    await stop(second);
+
+    // 全新的状态目录加 --out：随新建的工程一起记进去
+    const third = await start({ cliRoot: root, cliOut: out, stateDir: path.join(tmp, 'state2') });
+    expect((await list(third)).projects[0]!.outputDir).toBe(out);
+
+    // --out 落在打开的那个工程的照片文件夹里面：拒绝启动。配置那一关只拿配置里的照片目录比，
+    // 查不出来（配置里是 photos，这个工程是「出行」），所以得在这里把关
+    const inside = path.join(root, '里面');
+    await expect(start({ cliOut: inside })).rejects.toThrow(/输出目录不能在照片目录里面/);
+    expect(existsSync(inside)).toBe(false);
   });
 });

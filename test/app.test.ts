@@ -13,15 +13,18 @@ import path from 'node:path';
 import sharp from 'sharp';
 import type { Hono } from 'hono';
 import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Project, ProjectList } from '../src/shared/types';
 import { createApply, type Apply } from '../src/server/apply';
-import { createApp, defaultStaticDir } from '../src/server/app';
+import { createApp, defaultStaticDir, type AppDeps } from '../src/server/app';
 import { COOKIE_NAME, createAuth } from '../src/server/auth';
 import { createEvents } from '../src/server/events';
 import { createLan, type LanOptions } from '../src/server/lan';
 import { createIndexer, type Indexer } from '../src/server/indexer';
 import { createMarks, type MarkStore } from '../src/server/marks';
 import type { Opener } from '../src/server/opener';
+import { createProjects } from '../src/server/projects';
 import { pathsFor, photoId } from '../src/server/storage';
+import { createApplyState, createWorkspace, type Workspace } from '../src/server/workspace';
 import { expectedTakenAt, makeJpeg, readUntil, settled, wallClock } from './fixtures';
 
 let dist: string;
@@ -76,7 +79,43 @@ const noopOpener = (): Opener => ({
   pickFolder: async () => undefined,
 });
 
-const make = () => createApp({ namespace: 'ns123', staticDir: dist, ...emptyDeps() });
+const TEST_PROJECT: Project = {
+  id: 'abc123def456',
+  name: '测试照片',
+  photoRoot: path.join('test', 'photos'),
+  outputDir: path.join('test', 'out'),
+  createdAt: '2026-12-05T12:00:00.000Z',
+  lastOpenedAt: '2026-12-05T12:00:00.000Z',
+};
+
+type OpenParts = { namespace: string; indexer: Indexer; marks: MarkStore; apply: Apply };
+/** 给不碰工程接口的用例放工程列表的地方。有的用例在 beforeEach 之前就要建依赖，所以不跟着 dist 走 */
+const SPARE_STATE = mkdtempSync(path.join(tmpdir(), 'pc-spare-state-'));
+
+/**
+ * 用例已经自己建好了索引器、标记、整理：把它们装成"这个工程已经打开了"。
+ * 只关心照片接口的用例用这个，工程相关的接口另外建依赖。
+ */
+function opened(
+  ports: OpenParts & Omit<AppDeps, 'workspace' | 'projects' | 'applyState'>,
+): AppDeps {
+  const { namespace, indexer, marks, apply, ...rest } = ports;
+  const workspace: Workspace = {
+    current: () => ({ project: TEST_PROJECT, namespace, indexer, marks, apply }),
+    open: async () => undefined,
+    close: async () => undefined,
+    busy: () => false,
+  };
+  return {
+    ...rest,
+    workspace,
+    // 一个空着的工程列表：这些用例不碰工程的接口
+    projects: createProjects({ stateDir: SPARE_STATE }),
+    applyState: createApplyState(),
+  };
+}
+
+const make = () => createApp(opened({ namespace: 'ns123', staticDir: dist, ...emptyDeps() }));
 
 describe('健康检查', () => {
   it('返回名字空间、是否电脑端、局域网是否开启', async () => {
@@ -87,7 +126,7 @@ describe('健康检查', () => {
       namespace: 'ns123',
       isHost: true,
       lan: { enabled: false },
-      project: null,
+      project: { id: TEST_PROJECT.id, name: TEST_PROJECT.name },
     });
   });
 });
@@ -132,11 +171,13 @@ describe('托管打包后的页面', () => {
   });
 
   it('还没有构建页面时说明该怎么做', async () => {
-    const res = await createApp({
-      namespace: 'ns123',
-      staticDir: path.join(dist, 'missing'),
-      ...emptyDeps(),
-    }).request('/');
+    const res = await createApp(
+      opened({
+        namespace: 'ns123',
+        staticDir: path.join(dist, 'missing'),
+        ...emptyDeps(),
+      }),
+    ).request('/');
     expect(res.status).toBe(503);
     expect(await res.text()).toMatch(/npm run build/);
   });
@@ -156,12 +197,14 @@ describe('接口的兜底', () => {
   });
 
   it('处理过程出错时返回 500 的 JSON，不把内部细节漏给页面', async () => {
-    const app = createApp({
-      namespace: 'ns123',
-      staticDir: dist,
-      ...emptyDeps(),
-      debugError: true,
-    });
+    const app = createApp(
+      opened({
+        namespace: 'ns123',
+        staticDir: dist,
+        ...emptyDeps(),
+        debugError: true,
+      }),
+    );
     const res = await app.request('/api/__boom');
     expect(res.status).toBe(500);
     expect(await res.json()).toEqual({ error: '服务器内部错误' });
@@ -235,16 +278,18 @@ beforeAll(async () => {
   marksFile = pathsFor(state, 'ns123').marksFile;
   out = path.join(state, '..', `${path.basename(state)}-out`);
   photoApply = createApply({ indexer, marks, photoRoot: photos, outputDir: out });
-  photoApp = createApp({
-    namespace: 'ns123',
-    staticDir: path.join(photos, '..', 'no-dist'),
-    indexer,
-    marks,
-    apply: photoApply,
-    opener: noopOpener(),
-    isHost: () => true,
-    ...netDeps(state),
-  });
+  photoApp = createApp(
+    opened({
+      namespace: 'ns123',
+      staticDir: path.join(photos, '..', 'no-dist'),
+      indexer,
+      marks,
+      apply: photoApply,
+      opener: noopOpener(),
+      isHost: () => true,
+      ...netDeps(state),
+    }),
+  );
   await indexer.scan();
   await settled(indexer);
 }, 60_000);
@@ -254,6 +299,7 @@ afterAll(async () => {
   rmSync(photos, { recursive: true, force: true });
   rmSync(state, { recursive: true, force: true });
   rmSync(out, { recursive: true, force: true });
+  rmSync(SPARE_STATE, { recursive: true, force: true });
 });
 
 const getJson = async (url: string) => (await photoApp.request(url)).json();
@@ -598,16 +644,18 @@ describe('系统入口和重新扫描（只有电脑能用）', () => {
     });
 
   beforeAll(() => {
-    sysApp = createApp({
-      namespace: 'ns123',
-      staticDir: path.join(photos, '..', 'no-dist'),
-      indexer,
-      marks,
-      apply: photoApply,
-      opener,
-      isHost: () => host,
-      ...netDeps(state),
-    });
+    sysApp = createApp(
+      opened({
+        namespace: 'ns123',
+        staticDir: path.join(photos, '..', 'no-dist'),
+        indexer,
+        marks,
+        apply: photoApply,
+        opener,
+        isHost: () => host,
+        ...netDeps(state),
+      }),
+    );
   });
 
   beforeEach(() => {
@@ -669,21 +717,23 @@ describe('系统入口和重新扫描（只有电脑能用）', () => {
       namespace: 'ns9',
     });
     const ownMarks = createMarks({ stateDir, namespace: 'ns9' });
-    const app = createApp({
-      namespace: 'ns9',
-      staticDir: dir,
-      indexer: ownIndexer,
-      marks: ownMarks,
-      apply: createApply({
+    const app = createApp(
+      opened({
+        namespace: 'ns9',
+        staticDir: dir,
         indexer: ownIndexer,
         marks: ownMarks,
-        photoRoot: dir,
-        outputDir: `${dir}-out`,
+        apply: createApply({
+          indexer: ownIndexer,
+          marks: ownMarks,
+          photoRoot: dir,
+          outputDir: `${dir}-out`,
+        }),
+        opener: noopOpener(),
+        isHost: () => true,
+        ...netDeps(stateDir),
       }),
-      opener: noopOpener(),
-      isHost: () => true,
-      ...netDeps(stateDir),
-    });
+    );
     try {
       await ownIndexer.scan();
       const rels = async () =>
@@ -760,16 +810,21 @@ describe('家人一起筛：手机通过局域网进来', () => {
   const kit = (listen?: Pick<LanOptions, 'listenOn' | 'listenOff'>) => {
     const identity = { host: true };
     const net = netDeps(state, listen);
-    const deps = {
+    const deps = opened({
       namespace: 'ns123',
       staticDir: path.join(photos, '..', 'no-dist'),
       indexer,
       marks,
       apply: photoApply,
-      opener: noopOpener(),
+      opener: {
+        openImage: vi.fn<Opener['openImage']>(),
+        reveal: vi.fn<Opener['reveal']>(),
+        openUrl: vi.fn<Opener['openUrl']>(),
+        pickFolder: vi.fn<Opener['pickFolder']>(),
+      },
       isHost: () => identity.host,
       ...net,
-    };
+    });
     return {
       app: createApp(deps),
       deps,
@@ -913,7 +968,7 @@ describe('家人一起筛：手机通过局域网进来', () => {
   });
 
   it('登录了的手机也只能浏览和标记：电脑才能做的操作一律 403', async () => {
-    const { app, lan, asPhone } = kit();
+    const { app, deps, lan, asPhone } = kit();
     await lan.enable();
     asPhone();
     const { cookie } = await loginAsPhone(app, lan.status().pin!);
@@ -924,6 +979,11 @@ describe('家人一起筛：手机通过局域网进来', () => {
       ['/api/apply', { dryRun: false }],
       ['/api/lan', { enabled: false }],
       ['/api/lan', { newPin: true }],
+      // 管理工程、选文件夹，也都只有电脑能做
+      ['/api/projects', { photoRoot: 'x:\\照片' }],
+      ['/api/projects/abc123def456/open', {}],
+      ['/api/projects/abc123def456/forget', {}],
+      ['/api/pick-folder', {}],
     ];
     for (const [url, body] of cases) {
       const res = await app.request(url, {
@@ -934,8 +994,9 @@ describe('家人一起筛：手机通过局域网进来', () => {
       expect(res.status, url).toBe(403);
       expect(await res.json(), url).toEqual({ error: '只能在电脑上做这个操作' });
     }
-    // 局域网模式没被关掉，口令也没被换掉
+    // 局域网模式没被关掉，口令也没被换掉；也没有弹出任何窗口
     expect(lan.enabled()).toBe(true);
+    expect(deps.opener.pickFolder).not.toHaveBeenCalled();
   });
 
   it('手机上看不到口令', async () => {
@@ -1017,5 +1078,164 @@ describe('家人一起筛：手机通过局域网进来', () => {
     expect((await app.request('/api/photos', { headers: { cookie: again.cookie! } })).status).toBe(
       200,
     );
+  });
+});
+
+describe('工程的接口', () => {
+  const JSON_HEADERS = { 'content-type': 'application/json' };
+  const post = (app: Hono, url: string, body?: unknown) =>
+    app.request(url, {
+      method: 'POST',
+      headers: body === undefined ? undefined : JSON_HEADERS,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  const cleanups: (() => Promise<void>)[] = [];
+
+  afterEach(async () => {
+    for (const clean of cleanups.splice(0)) {
+      await clean();
+    }
+  });
+
+  /** 真的工程列表和 workspace（都在临时目录里）；系统程序调用只记下来 */
+  function kit() {
+    const root = mkdtempSync(path.join(tmpdir(), 'pc-proj-'));
+    const stateDir = path.join(root, 'state');
+    const net = netDeps(stateDir);
+    const identity = { host: true };
+    const state = { applying: false };
+    const workspace = createWorkspace({
+      stateDir,
+      events: net.events,
+      applyRunning: () => state.applying,
+    });
+    const projects = createProjects({ stateDir, activate: (project) => workspace.open(project) });
+    const applyState = createApplyState();
+    const opener = {
+      openImage: vi.fn<Opener['openImage']>(),
+      reveal: vi.fn<Opener['reveal']>(),
+      openUrl: vi.fn<Opener['openUrl']>(),
+      pickFolder: vi.fn<Opener['pickFolder']>(),
+    };
+    const app = createApp({
+      staticDir: path.join(root, 'no-dist'),
+      workspace,
+      projects,
+      opener,
+      isHost: () => identity.host,
+      ...net,
+      applyState,
+    });
+    cleanups.push(async () => {
+      await workspace.close();
+      rmSync(root, { recursive: true, force: true });
+    });
+    return { app, root, state, opener, workspace, projects, events: net.events, applyState };
+  }
+
+  it('没有打开的工程：照片、会话、分组、标记返回空，图片 404，应用筛选 400', async () => {
+    const { app } = kit();
+    expect(await (await app.request('/api/photos')).json()).toEqual([]);
+    expect(await (await app.request('/api/sessions')).json()).toEqual([]);
+    expect(await (await app.request('/api/groups?threshold=0.85')).json()).toEqual([]);
+    expect(await (await app.request('/api/marks')).json()).toEqual({ marks: {} });
+    expect((await app.request(`/img/thumb/${'0'.repeat(16)}`)).status).toBe(404);
+    const applied = await post(app, '/api/apply', { dryRun: false });
+    expect(applied.status).toBe(400);
+    expect(((await applied.json()) as { error: string }).error).toContain('没有打开');
+    expect(await (await app.request('/api/health')).json()).toMatchObject({
+      project: null,
+      namespace: '',
+    });
+  });
+
+  it('新建工程：参数不对 400；建好以后它是当前工程，并且广播 project 事件', async () => {
+    const { app, root, events } = kit();
+    expect((await post(app, '/api/projects', { photoRoot: 42 })).status).toBe(400);
+    expect((await post(app, '/api/projects', { photoRoot: '' })).status).toBe(400);
+    expect((await post(app, '/api/projects', {})).status).toBe(400);
+
+    const dir = path.join(root, 'A');
+    mkdirSync(dir);
+    const broadcast = vi.spyOn(events, 'broadcast');
+    const res = await post(app, '/api/projects', { photoRoot: dir });
+    expect(res.status).toBe(200);
+    const list = (await res.json()) as ProjectList;
+    expect(list.projects.map((project) => project.name)).toEqual(['A']);
+    expect(list.active).toBe(list.projects[0]!.id);
+    expect(broadcast).toHaveBeenCalledWith('project', { id: list.active, name: 'A' });
+    expect(await (await app.request('/api/health')).json()).toMatchObject({
+      project: { id: list.active, name: 'A' },
+    });
+  });
+
+  it('列表里当前工程的张数和标记数是活数据，和照片接口对得上', async () => {
+    const { app, root, workspace } = kit();
+    const dir = path.join(root, 'A');
+    mkdirSync(dir);
+    const jpeg = await makeJpeg({
+      width: 320,
+      height: 200,
+      takenAt: wallClock(0),
+      offset: '+08:00',
+    });
+    writeFileSync(path.join(dir, 'a.jpg'), jpeg);
+    writeFileSync(path.join(dir, 'b.jpg'), jpeg);
+    const created = (await (
+      await post(app, '/api/projects', { photoRoot: dir })
+    ).json()) as ProjectList;
+    await settled(workspace.current()!.indexer);
+    const photos = (await (await app.request('/api/photos')).json()) as { id: string }[];
+    await post(app, '/api/marks', { ids: [photos[0]!.id], mark: 'keep', by: '我的电脑' });
+
+    const list = (await (await app.request('/api/projects')).json()) as ProjectList;
+    expect(list.projects.find((project) => project.id === created.active)).toMatchObject({
+      total: 2,
+      keep: 1,
+      reject: 0,
+      missing: false,
+    });
+  });
+
+  it('没有这个工程 404；正在整理照片时不让建也不让切，列表不变；当前工程移不掉', async () => {
+    const { app, root, state, projects } = kit();
+    const dirA = path.join(root, 'A');
+    mkdirSync(dirA);
+    await post(app, '/api/projects', { photoRoot: dirA });
+    expect((await post(app, '/api/projects/ffffffffffff/open')).status).toBe(404);
+    expect((await post(app, '/api/projects/ffffffffffff/forget')).status).toBe(404);
+
+    const dirB = path.join(root, 'B');
+    mkdirSync(dirB);
+    state.applying = true;
+    const refused = await post(app, '/api/projects', { photoRoot: dirB });
+    expect(refused.status).toBe(400);
+    expect(((await refused.json()) as { error: string }).error).toContain('整理照片');
+    expect(
+      ((await (await app.request('/api/projects')).json()) as ProjectList).projects,
+    ).toHaveLength(1);
+    state.applying = false;
+    expect((await post(app, '/api/projects', { photoRoot: dirB })).status).toBe(200);
+
+    const current = projects.active()!;
+    const kept = await post(app, `/api/projects/${current.id}/forget`);
+    expect(kept.status).toBe(400);
+    expect(((await kept.json()) as { error: string }).error).toBe(
+      '当前打开的工程不能移除，先切到别的工程',
+    );
+  });
+
+  it('选文件夹：选中的路径原样返回；取消是 null；这个系统做不了就说不支持', async () => {
+    const { app, opener } = kit();
+    const picked = String.raw`D:\照片\2027元旦`;
+    opener.pickFolder.mockResolvedValue(picked);
+    expect(await (await post(app, '/api/pick-folder')).json()).toEqual({ path: picked });
+    opener.pickFolder.mockResolvedValue(undefined);
+    expect(await (await post(app, '/api/pick-folder')).json()).toEqual({ path: null });
+    opener.pickFolder.mockRejectedValue(new Error('powershell 坏了'));
+    expect(await (await post(app, '/api/pick-folder')).json()).toEqual({
+      path: null,
+      unsupported: true,
+    });
   });
 });

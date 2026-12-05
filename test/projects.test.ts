@@ -268,4 +268,67 @@ describe('projects 的规则', () => {
     await third.startup(makeConfig({ cliRoot: root, cliOut: path.join(tmp, '别处') }));
     expect(third.active()!.outputDir).toBe(path.join(tmp, '别处'));
   });
+
+  it('打开这一步没成功（比如正在整理照片）：列表、当前工程、projects.json 都不变', async () => {
+    const a = path.join(tmp, 'a');
+    const b = path.join(tmp, 'b');
+    const c = path.join(tmp, 'c');
+    for (const dir of [a, b, c]) {
+      mkdirSync(dir);
+    }
+    let refused = false;
+    const projects = createProjects({
+      stateDir,
+      now: clock(),
+      activate: async () => {
+        if (refused) {
+          throw new Error('正在整理照片');
+        }
+      },
+    });
+    const file = path.join(stateDir, 'projects.json');
+    await projects.create(a);
+    const before = readFileSync(file, 'utf8');
+    const beforeList = await projects.list();
+
+    refused = true;
+    // 新建：打不开就不加进列表
+    await expect(projects.create(b)).rejects.toThrow('正在整理照片');
+    expect(await projects.list()).toEqual(beforeList);
+    expect(readFileSync(file, 'utf8')).toBe(before);
+
+    refused = false;
+    await projects.create(c);
+    const atC = readFileSync(file, 'utf8');
+    refused = true;
+    // 切换：切不过去时当前工程不变（还是 c）
+    await expect(projects.open(beforeList.projects[0]!.id)).rejects.toThrow('正在整理照片');
+    const after = await projects.list();
+    expect(after.active).toBe(after.projects.find((project) => project.name === 'c')!.id);
+    expect(projects.active()!.name).toBe('c');
+    expect(readFileSync(file, 'utf8')).toBe(atC);
+  });
+
+  it('切换到当前工程本身：什么都不做，不重新打开一遍', async () => {
+    const a = path.join(tmp, 'a');
+    const b = path.join(tmp, 'b');
+    mkdirSync(a);
+    mkdirSync(b);
+    const activated: string[] = [];
+    const projects = createProjects({
+      stateDir,
+      now: clock(),
+      activate: async (project) => {
+        activated.push(project.name);
+      },
+    });
+    await projects.create(a);
+    await projects.create(b);
+    expect(activated).toEqual(['a', 'b']);
+    const before = readFileSync(path.join(stateDir, 'projects.json'), 'utf8');
+    const list = await projects.open(projects.active()!.id);
+    expect(activated).toEqual(['a', 'b']);
+    expect(list.active).toBe(projects.active()!.id);
+    expect(readFileSync(path.join(stateDir, 'projects.json'), 'utf8')).toBe(before);
+  });
 });

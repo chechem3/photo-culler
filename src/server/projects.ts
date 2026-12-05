@@ -40,6 +40,11 @@ export interface ProjectsOptions {
   stateDir: string;
   /** 测试时固定时间用；时间戳和各个时刻都从它来 */
   now?: () => Date;
+  /**
+   * "打开这个工程"时真正要做的事（切换 workspace）。在改动列表之前调用：
+   * 它拒绝了（正在整理照片、标记文件坏了），列表和当前工程都原样不动。
+   */
+  activate?: (project: Project) => Promise<void>;
 }
 
 export interface Projects {
@@ -47,7 +52,10 @@ export interface Projects {
   list(): Promise<ProjectList>;
   /** 新建并切换过去。规则不满足时抛 ProjectError */
   create(photoRoot: string, outputDir?: string): Promise<ProjectList>;
-  /** 切换过去。没有这个工程抛 ProjectNotFoundError，文件夹找不到抛 ProjectError */
+  /**
+   * 切换过去。没有这个工程抛 ProjectNotFoundError，文件夹找不到抛 ProjectError。
+   * 它已经是当前工程时什么都不做。
+   */
   open(id: string): Promise<ProjectList>;
   /** 从列表移除。不删任何文件：照片、标记、筛选结果、缓存都原样留着 */
   forget(id: string): Promise<ProjectList>;
@@ -86,6 +94,7 @@ export function createProjects(options: ProjectsOptions): Projects {
   const stateDir = path.resolve(options.stateDir);
   const now = options.now ?? (() => new Date());
   const file = path.join(stateDir, PROJECTS_FILE);
+  const activate = options.activate ?? (async () => undefined);
   let records: Project[] = [];
   // projects.json 里记的"上次用的"；打开过但都找不到时它还在，文件夹回来就能再打开
   let storedActiveId: string | null = null;
@@ -177,121 +186,127 @@ export function createProjects(options: ProjectsOptions): Projects {
     projects: await Promise.all(records.map(diskSummary)),
   });
 
-  return {
-    list,
+  /** 记下"现在打开的是它"，写盘 */
+  const markOpened = async (record: Project): Promise<void> => {
+    storedActiveId = record.id;
+    openedId = record.id;
+    record.lastOpenedAt = now().toISOString();
+    await save();
+  };
 
-    async create(photoRoot, outputDir) {
-      const root = path.resolve(photoRoot);
-      if (!(await folderExists(root))) {
-        throw new ProjectError(`文件夹不存在或不是文件夹：${root}`);
+  const create = async (photoRoot: string, outputDir?: string): Promise<ProjectList> => {
+    const root = path.resolve(photoRoot);
+    if (!(await folderExists(root))) {
+      throw new ProjectError(`文件夹不存在或不是文件夹：${root}`);
+    }
+    const existing = records.find((record) => sameFolder(record.photoRoot, root));
+    if (existing) {
+      throw new ProjectError(`这个文件夹已经是工程了：${existing.name}`);
+    }
+    if (isInside(root, stateDir) || normalizeAbsPath(root) === normalizeAbsPath(stateDir)) {
+      throw new ProjectError(`状态目录不能在照片文件夹里面：${stateDir}`);
+    }
+    // 时间戳和记录时刻用同一个"现在"
+    const at = now();
+    let out: string;
+    if (outputDir !== undefined) {
+      out = path.resolve(outputDir);
+      if (isInside(root, out) || normalizeAbsPath(root) === normalizeAbsPath(out)) {
+        throw new ProjectError(`筛选结果文件夹不能在照片文件夹里面（原图只读）：${out}`);
       }
-      const existing = records.find((record) => sameFolder(record.photoRoot, root));
-      if (existing) {
-        throw new ProjectError(`这个文件夹已经是工程了：${existing.name}`);
-      }
-      if (isInside(root, stateDir) || normalizeAbsPath(root) === normalizeAbsPath(stateDir)) {
-        throw new ProjectError(`状态目录不能在照片文件夹里面：${stateDir}`);
-      }
-      // 时间戳和记录时刻用同一个"现在"
-      const at = now();
-      let out: string;
-      if (outputDir !== undefined) {
-        out = path.resolve(outputDir);
-        if (isInside(root, out) || normalizeAbsPath(root) === normalizeAbsPath(out)) {
-          throw new ProjectError(`筛选结果文件夹不能在照片文件夹里面（原图只读）：${out}`);
-        }
-      } else {
-        out = defaultOutput(root, at);
-      }
-      const createdAt = at.toISOString();
+    } else {
+      out = defaultOutput(root, at);
+    }
+    const createdAt = at.toISOString();
+    const record: Project = {
+      id: randomId(),
+      name: path.basename(root),
+      photoRoot: root,
+      outputDir: out,
+      createdAt,
+      lastOpenedAt: createdAt,
+    };
+    // 先打开它；打不开（比如这个文件夹以前的标记文件坏了）就不加进列表
+    await activate(record);
+    records.push(record);
+    await markOpened(record);
+    return list();
+  };
+
+  const open = async (id: string): Promise<ProjectList> => {
+    const record = byId(id);
+    if (!record) {
+      throw new ProjectNotFoundError(`没有这个工程：${id}`);
+    }
+    if (!(await folderExists(record.photoRoot))) {
+      throw new ProjectError(`找不到文件夹：${record.photoRoot}`);
+    }
+    if (id !== openedId) {
+      await activate(record);
+      await markOpened(record);
+    }
+    return list();
+  };
+
+  const forget = async (id: string): Promise<ProjectList> => {
+    if (!byId(id)) {
+      throw new ProjectNotFoundError(`没有这个工程：${id}`);
+    }
+    if (records.length <= 1) {
+      throw new ProjectError('列表里至少要留一个工程');
+    }
+    if (id === openedId) {
+      throw new ProjectError('当前打开的工程不能移除，先切到别的工程');
+    }
+    records = records.filter((record) => record.id !== id);
+    await save();
+    return list();
+  };
+
+  const startup = async (config: Config): Promise<void> => {
+    const hasList = load();
+    if (config.cliRoot !== undefined) {
+      const found = records.find((record) => sameFolder(record.photoRoot, config.cliRoot!));
+      // 列表里没有就新建一个；随 --root 新建时 --out 一起记进去，没给就按时间戳规则
+      await (found ? open(found.id) : create(config.cliRoot, config.cliOut));
+      return;
+    }
+    if (!hasList) {
+      // 第一次运行：配置里的照片目录变成第一个工程，筛选结果沿用配置，不套时间戳规则
+      const at = now().toISOString();
       const record: Project = {
         id: randomId(),
-        name: path.basename(root),
-        photoRoot: root,
-        outputDir: out,
-        createdAt,
-        lastOpenedAt: createdAt,
+        name: path.basename(config.photoRoot),
+        photoRoot: path.resolve(config.photoRoot),
+        outputDir: path.resolve(config.outputDir),
+        createdAt: at,
+        lastOpenedAt: at,
       };
+      await activate(record);
       records.push(record);
-      storedActiveId = record.id;
-      openedId = record.id;
-      await save();
-      return list();
-    },
-
-    async open(id) {
+      await markOpened(record);
+      return;
+    }
+    // 上次用的优先，然后按列表顺序找第一个找得到的；都找不到就空着
+    const order = [...new Set([storedActiveId, ...records.map((record) => record.id)])].filter(
+      (id): id is string => id !== null,
+    );
+    for (const id of order) {
       const record = byId(id);
-      if (!record) {
-        throw new ProjectNotFoundError(`没有这个工程：${id}`);
-      }
-      if (!(await folderExists(record.photoRoot))) {
-        throw new ProjectError(`找不到文件夹：${record.photoRoot}`);
-      }
-      storedActiveId = id;
-      openedId = id;
-      record.lastOpenedAt = now().toISOString();
-      await save();
-      return list();
-    },
-
-    async forget(id) {
-      if (!byId(id)) {
-        throw new ProjectNotFoundError(`没有这个工程：${id}`);
-      }
-      if (records.length <= 1) {
-        throw new ProjectError('列表里至少要留一个工程');
-      }
-      if (id === (openedId ?? storedActiveId)) {
-        throw new ProjectError('当前打开的工程不能移除，先切到别的工程');
-      }
-      records = records.filter((record) => record.id !== id);
-      await save();
-      return list();
-    },
-
-    async startup(config) {
-      const hasList = load();
-      if (config.cliRoot !== undefined) {
-        const found = records.find((record) => sameFolder(record.photoRoot, config.cliRoot!));
-        if (found) {
-          await this.open(found.id);
-        } else {
-          // 随 --root 新建工程时，--out 一起记进去；没给就按时间戳规则
-          await this.create(config.cliRoot, config.cliOut);
-        }
+      if (record && (await folderExists(record.photoRoot))) {
+        await open(id);
         return;
       }
-      if (!hasList) {
-        // 第一次运行：配置里的照片目录变成第一个工程，筛选结果沿用配置，不套时间戳规则
-        const at = now().toISOString();
-        const record: Project = {
-          id: randomId(),
-          name: path.basename(config.photoRoot),
-          photoRoot: path.resolve(config.photoRoot),
-          outputDir: path.resolve(config.outputDir),
-          createdAt: at,
-          lastOpenedAt: at,
-        };
-        records.push(record);
-        storedActiveId = record.id;
-        openedId = record.id;
-        await save();
-        return;
-      }
-      // 上次用的优先，然后按列表顺序找第一个找得到的；都找不到就空着
-      const order = [...new Set([storedActiveId, ...records.map((record) => record.id)])].filter(
-        (id): id is string => id !== null,
-      );
-      for (const id of order) {
-        const record = byId(id);
-        if (record && (await folderExists(record.photoRoot))) {
-          await this.open(id);
-          return;
-        }
-      }
-      openedId = null;
-    },
+    }
+    openedId = null;
+  };
 
+  return {
+    list,
+    create,
+    open,
+    forget,
+    startup,
     active: () => (openedId === null ? null : (byId(openedId) ?? null)),
   };
 }
