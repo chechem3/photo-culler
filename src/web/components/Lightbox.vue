@@ -607,6 +607,8 @@ watch(
       <button type="button" class="mark keep" @click="markAndNext('keep')">保留</button>
       <button type="button" class="mark reject" @click="markAndNext('reject')">删除</button>
       <button type="button" @click="markAndNext(null)">取消标记</button>
+      <!-- 长按保存下来的是屏幕上显示的那张图，也就是预览图；要原图，就在新标签页里打开原图的文件 -->
+      <a v-if="photo" :href="originalUrl(photo)" target="_blank" rel="noopener">原图</a>
     </div>
 
     <template v-if="!mobile">
@@ -801,23 +803,27 @@ watch(
 }
 
 .toolbar button,
-.mobile-bar button {
+.mobile-bar button,
+.mobile-bar a {
   padding: 7px 12px;
   border: 1px solid #3a3a3a;
   border-radius: 6px;
   background: #1f1f1f;
   color: var(--fg);
   font-size: 14px;
+  text-decoration: none;
   cursor: pointer;
 }
 
 .toolbar button:hover,
-.mobile-bar button:hover {
+.mobile-bar button:hover,
+.mobile-bar a:hover {
   background: #2c2c2c;
 }
 
 .toolbar button:focus-visible,
 .mobile-bar button:focus-visible,
+.mobile-bar a:focus-visible,
 .nav:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
@@ -854,14 +860,18 @@ watch(
 
 .mobile-bar {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 8px;
+  /* 五个并排：关闭、保留、删除、取消标记、原图。窄屏上也放得下，所以字和间距收一点 */
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
   padding: 8px 12px calc(10px + env(safe-area-inset-bottom, 0px));
 }
 
-.mobile-bar button {
-  padding: 14px 4px;
-  font-size: 16px;
+.mobile-bar button,
+.mobile-bar a {
+  padding: 14px 2px;
+  font-size: 15px;
+  text-align: center;
+  white-space: nowrap;
 }
 
 .nav {

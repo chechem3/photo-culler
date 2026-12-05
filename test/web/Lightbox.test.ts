@@ -488,7 +488,7 @@ describe('Lightbox：按钮', () => {
     expect(document.activeElement).not.toBe(buttons[0]!.element);
   });
 
-  it('手机上底部固定一排：关闭、保留、删除、取消标记', async () => {
+  it('手机上底部固定一排按钮：关闭、保留、删除、取消标记', async () => {
     setup({ mobile: true });
     expect(element('.toolbar').exists()).toBe(false);
     const bar = element('.mobile-bar');
@@ -502,5 +502,29 @@ describe('Lightbox：按钮', () => {
     expect(marks()).toEqual([[['id2'], 'keep']]);
     await bar.findAll('button')[0]!.trigger('click');
     expect(wrapper!.emitted('close')).toEqual([[]]);
+  });
+
+  // 长按保存下来的是屏幕上显示的那张图，也就是预览图。要原图，就在新标签页里打开原图的文件
+  it('手机上底部还有"原图"：在新标签页里打开这张照片的原图文件', () => {
+    setup({ mobile: true });
+    const link = element('.mobile-bar a');
+    expect(link.text()).toBe('原图');
+    expect(link.attributes('href')).toBe(originalUrl(photos[1]!));
+    expect(link.attributes('target')).toBe('_blank');
+    expect(link.attributes('rel')).toBe('noopener');
+    // 大图本身照旧只加载预览图
+    expect(wrapper!.findAll('img[src*="/img/original/"]')).toHaveLength(0);
+  });
+
+  it('放大之后手机上也不把原图加载进大图，"原图"链接一直指着原图文件', async () => {
+    setup({ mobile: true, isHost: false });
+    await key('1');
+    expect(element('.hi').attributes('src')).toBe(previewUrl(photos[1]!, 3200));
+    expect(element('.mobile-bar a').attributes('href')).toBe(originalUrl(photos[1]!));
+  });
+
+  it('电脑上没有"原图"按钮：已经有 100% 和系统看图软件', () => {
+    setup();
+    expect(wrapper!.findAll('a').map((link) => link.text())).not.toContain('原图');
   });
 });
