@@ -741,6 +741,20 @@ describe('App 工程', () => {
     expect(page.find('.switcher').exists()).toBe(false);
   });
 
+  it('电脑上的窗口变窄：菜单里有工程切换器，能切换和新建', async () => {
+    coarse = true;
+    const page = await setup();
+    await button('菜单').trigger('click');
+    const switcher = page.find('header.phone .switcher');
+    expect(switcher.exists()).toBe(true);
+    expect(switcher.find('button.trigger').text()).toContain('辰山植物园');
+    // 有切换器就够了，不再另写一行"工程：…"
+    expect(page.text()).not.toContain('工程：');
+    await switcher.find('button.trigger').trigger('click');
+    expect(page.find('[role="dialog"][aria-label="工程"]').text()).toContain('2027 元旦');
+    expect(page.text()).toContain('新建工程');
+  });
+
   it('新建工程…：打开窗口；建好了整页刷新', async () => {
     const refresh = reload();
     const page = await setup();

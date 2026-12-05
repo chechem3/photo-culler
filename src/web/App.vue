@@ -617,8 +617,7 @@ onBeforeUnmount(() => {
           <span v-if="onlineText" class="online">{{ onlineText }}</span>
         </div>
         <div v-if="menuOpen" class="menu">
-          <p class="counts">工程：{{ currentProject?.name ?? '没有打开的工程' }}</p>
-          <!-- 窄窗口里的电脑还能切换工程；家人的手机上只看当前工程的名字 -->
+          <!-- 窄窗口里的电脑：菜单里有工程切换器，切换和新建都能做 -->
           <ProjectSwitcher
             v-if="isHost"
             :list="switcherList"
@@ -627,6 +626,8 @@ onBeforeUnmount(() => {
             @forget="forgetProject"
             @create="projectOpen = true"
           />
+          <!-- 家人的手机上只写当前工程的名字，没有列表 -->
+          <p v-else class="counts">工程：{{ currentProject?.name ?? '没有打开的工程' }}</p>
           <p class="counts">
             保留 {{ counts.keep }} · 删除 {{ counts.reject }} · 未标记 {{ counts.unmarked }}
           </p>
