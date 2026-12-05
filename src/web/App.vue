@@ -281,6 +281,30 @@ const counts = computed(() => {
   return { keep, reject, unmarked: photos.value.length - keep - reject };
 });
 
+/**
+ * 给工程列表的数据。当前打开的工程用页面上的数（和顶栏的计数是同一份，标记一变就跟着变）；
+ * 别的工程页面不知道，用服务器读出来的。
+ */
+const switcherList = computed<ProjectList>(() => {
+  const list = projects.value;
+  if (!list || list.active === null) {
+    return list ?? NO_PROJECTS;
+  }
+  return {
+    ...list,
+    projects: list.projects.map((project) =>
+      project.id === list.active
+        ? {
+            ...project,
+            total: photos.value.length,
+            keep: counts.value.keep,
+            reject: counts.value.reject,
+          }
+        : project,
+    ),
+  };
+});
+
 const progressText = computed(() => {
   const current = progress.value;
   if (current.done || current.total === 0) {
@@ -509,7 +533,7 @@ onBeforeUnmount(() => {
     <template v-else>
       <header v-if="!mobile" class="topbar">
         <ProjectSwitcher
-          :list="projects ?? NO_PROJECTS"
+          :list="switcherList"
           :open="noProject"
           can-manage
           @switch="switchTo"
@@ -597,7 +621,7 @@ onBeforeUnmount(() => {
           <!-- 窄窗口里的电脑还能切换工程；家人的手机上只看当前工程的名字 -->
           <ProjectSwitcher
             v-if="isHost"
-            :list="projects ?? NO_PROJECTS"
+            :list="switcherList"
             can-manage
             @switch="switchTo"
             @forget="forgetProject"

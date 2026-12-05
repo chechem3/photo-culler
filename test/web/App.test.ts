@@ -782,4 +782,29 @@ describe('App 工程', () => {
     expect(calls.find((call) => call.path === '/api/projects/b1/forget')).toBeDefined();
     expect(page.findAll('li.project')).toHaveLength(1);
   });
+
+  it('列表里当前工程的张数和标记数用的是页面上的数，和顶栏对得上', async () => {
+    const page = await setup();
+    // 假服务器给的列表里是"12 张 · 还没标过"；标一张保留以后应该跟着变
+    await tiles()[0]!.trigger('click');
+    key('p');
+    key('Escape');
+    await flushPromises();
+    await openList();
+    const row = page.find('li.project.current');
+    expect(row.text()).toContain('12 张 · 保留 1 · 未标记 11');
+    expect(page.find('header.topbar .counts').text().replace(/\s+/g, ' ')).toContain(
+      '保留 1 · 删除 0 · 未标记 11',
+    );
+    // 列表是开着的时候又标了一张删除：不用重新读列表，当场跟着变。
+    // 刚关掉大图，焦点在网格的那张照片上：回车要留给它自己用，先把焦点移开
+    (document.activeElement as HTMLElement | null)?.blur();
+    key('Enter');
+    await flushPromises();
+    key('ArrowRight');
+    await flushPromises();
+    key('x');
+    await flushPromises();
+    expect(page.find('li.project.current').text()).toContain('12 张 · 保留 1 · 未标记 10');
+  });
 });
