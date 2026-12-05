@@ -4,6 +4,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { Hono, type Context } from 'hono';
+import { createMiddleware } from 'hono/factory';
 import { HTTPException } from 'hono/http-exception';
 import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
@@ -13,6 +14,7 @@ import type { Apply } from './apply';
 import { groups, similar, splitSessions, type GroupPhoto } from './grouping';
 import type { IndexedPhoto, Indexer } from './indexer';
 import type { MarkStore } from './marks';
+import type { Opener } from './opener';
 
 export interface AppDeps {
   namespace: string;
@@ -21,6 +23,10 @@ export interface AppDeps {
   indexer: Indexer;
   marks: MarkStore;
   apply: Apply;
+  /** 调系统程序：看图软件、资源管理器 */
+  opener: Opener;
+  /** 这次请求是不是来自电脑本机。手机（局域网）来的只能浏览和标记 */
+  isHost: (c: Context) => boolean;
   /** 只给测试用：加一个必然出错的接口，验证出错时的返回 */
   debugError?: boolean;
 }
@@ -183,6 +189,20 @@ export function createApp(deps: AppDeps): Hono {
     return result;
   };
 
+  // 只有电脑能做的操作：手机界面上没有入口，接口也直接拒绝
+  const hostOnly = createMiddleware(async (c, next) => {
+    if (!deps.isHost(c)) {
+      return c.json({ error: '只能在电脑上做这个操作' }, 403);
+    }
+    await next();
+  });
+
+  /** 原图的绝对路径：id 不认识，或者文件已经不在了，都返回 undefined */
+  const originalFile = async (id: string): Promise<string | undefined> => {
+    const file = ID_PATTERN.test(id) ? indexer.originalPath(id) : undefined;
+    return file && (await stat(file).catch(() => undefined))?.isFile() ? file : undefined;
+  };
+
   const hasPhoto = (id: string) =>
     ID_PATTERN.test(id) && indexer.listPhotos().some((photo) => photo.id === id);
   const noSuchPhoto = (c: Context) => c.json({ error: '没有这张照片' }, 404);
@@ -257,6 +277,7 @@ export function createApp(deps: AppDeps): Hono {
 
   app.post(
     '/api/apply',
+    hostOnly,
     zValidator('json', applyBody, (result, c) => {
       if (!result.success) {
         return badRequest(c, result.error);
@@ -273,6 +294,29 @@ export function createApp(deps: AppDeps): Hono {
       return c.json(result);
     },
   );
+
+  app.post('/api/open/:id', hostOnly, async (c) => {
+    const file = await originalFile(c.req.param('id'));
+    if (!file) {
+      return noSuchPhoto(c);
+    }
+    await deps.opener.openImage(file);
+    return c.body(null, 204);
+  });
+
+  app.post('/api/reveal/:id', hostOnly, async (c) => {
+    const file = await originalFile(c.req.param('id'));
+    if (!file) {
+      return noSuchPhoto(c);
+    }
+    await deps.opener.reveal(file);
+    return c.body(null, 204);
+  });
+
+  app.post('/api/rescan', hostOnly, async (c) => {
+    await indexer.rescan();
+    return c.json(indexer.progress());
+  });
 
   // ---- 图片 ----
 
@@ -312,10 +356,9 @@ export function createApp(deps: AppDeps): Hono {
   );
 
   app.get('/img/original/:id', async (c) => {
-    const id = c.req.param('id');
-    const file = ID_PATTERN.test(id) ? indexer.originalPath(id) : undefined;
+    const file = await originalFile(c.req.param('id'));
     const info = file ? await stat(file).catch(() => undefined) : undefined;
-    if (!file || !info?.isFile()) {
+    if (!file || !info) {
       return noSuchPhoto(c);
     }
     // 原图有十几 MB，边读边发，不整个读进内存

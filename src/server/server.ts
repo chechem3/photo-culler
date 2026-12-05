@@ -2,9 +2,11 @@ import type { AddressInfo } from 'node:net';
 import { serve, type ServerType } from '@hono/node-server';
 import { createApply } from './apply';
 import { createApp, defaultStaticDir } from './app';
+import { isHost } from './auth';
 import type { Config } from './config';
 import { createIndexer } from './indexer';
 import { createMarks } from './marks';
+import { opener } from './opener';
 import { namespace } from './storage';
 
 export interface ServerOptions {
@@ -89,6 +91,8 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       photoRoot: config.photoRoot,
       outputDir: config.outputDir,
     }),
+    opener,
+    isHost,
   });
   const fetchFn: FetchFn = (request) => app.fetch(request);
   const main = await listen(fetchFn, '127.0.0.1', config.port);

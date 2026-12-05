@@ -12,11 +12,12 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
 import type { Hono } from 'hono';
-import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { createApply } from '../src/server/apply';
+import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createApply, type Apply } from '../src/server/apply';
 import { createApp, defaultStaticDir } from '../src/server/app';
 import { createIndexer, type Indexer } from '../src/server/indexer';
 import { createMarks, type MarkStore } from '../src/server/marks';
+import type { Opener } from '../src/server/opener';
 import { pathsFor, photoId } from '../src/server/storage';
 import { expectedTakenAt, makeJpeg, settled, wallClock } from './fixtures';
 
@@ -45,8 +46,17 @@ const emptyDeps = () => {
     indexer,
     marks,
     apply: createApply({ indexer, marks, photoRoot, outputDir: path.join(dist, 'no-out') }),
+    opener: noopOpener(),
+    isHost: () => true,
   };
 };
+
+/** 什么都不做的系统程序调用：单元测试里不真的去开资源管理器 */
+const noopOpener = (): Opener => ({
+  openImage: async () => undefined,
+  reveal: async () => undefined,
+  openUrl: async () => undefined,
+});
 
 const make = () => createApp({ namespace: 'ns123', staticDir: dist, ...emptyDeps() });
 
@@ -147,6 +157,7 @@ let cache: string;
 let indexer: Indexer;
 let marks: MarkStore;
 let out: string;
+let photoApply: Apply;
 let photoApp: Hono;
 let marksFile: string;
 
@@ -204,12 +215,15 @@ beforeAll(async () => {
   marks = createMarks({ stateDir: state, namespace: 'ns123' });
   marksFile = pathsFor(state, 'ns123').marksFile;
   out = path.join(state, '..', `${path.basename(state)}-out`);
+  photoApply = createApply({ indexer, marks, photoRoot: photos, outputDir: out });
   photoApp = createApp({
     namespace: 'ns123',
     staticDir: path.join(photos, '..', 'no-dist'),
     indexer,
     marks,
-    apply: createApply({ indexer, marks, photoRoot: photos, outputDir: out }),
+    apply: photoApply,
+    opener: noopOpener(),
+    isHost: () => true,
   });
   await indexer.scan();
   await settled(indexer);
@@ -541,5 +555,145 @@ describe('应用筛选接口', () => {
     // 是复制：原位置的照片都还在
     expect(existsSync(path.join(photos, 'a.jpg'))).toBe(true);
     expect(existsSync(path.join(photos, 'nested', 'e.jpg'))).toBe(true);
+  });
+});
+
+describe('系统入口和重新扫描（只有电脑能用）', () => {
+  let host = true;
+  let sysApp: Hono;
+  const opener = {
+    openImage: vi.fn<Opener['openImage']>(),
+    reveal: vi.fn<Opener['reveal']>(),
+    openUrl: vi.fn<Opener['openUrl']>(),
+  };
+  const post = (url: string, body?: unknown) =>
+    sysApp.request(url, {
+      method: 'POST',
+      headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+
+  beforeAll(() => {
+    sysApp = createApp({
+      namespace: 'ns123',
+      staticDir: path.join(photos, '..', 'no-dist'),
+      indexer,
+      marks,
+      apply: photoApply,
+      opener,
+      isHost: () => host,
+    });
+  });
+
+  beforeEach(() => {
+    host = true;
+    opener.openImage.mockReset();
+    opener.reveal.mockReset();
+  });
+
+  it('用系统看图程序打开原图', async () => {
+    const res = await post(`/api/open/${ID.e}`);
+    expect(res.status).toBe(204);
+    expect(opener.openImage).toHaveBeenCalledExactlyOnceWith(path.join(photos, 'nested', 'e.jpg'));
+  });
+
+  it('在资源管理器里定位到原图', async () => {
+    const res = await post(`/api/reveal/${ID.a}`);
+    expect(res.status).toBe(204);
+    expect(opener.reveal).toHaveBeenCalledExactlyOnceWith(path.join(photos, 'a.jpg'));
+  });
+
+  it('照片不在索引内时返回 404，不调起任何程序', async () => {
+    for (const url of [
+      `/api/open/${photoId('nope.jpg')}`,
+      `/api/reveal/${photoId('nope.jpg')}`,
+      '/api/open/..%2F..%2Fpackage.json',
+      '/api/reveal/not-an-id',
+    ]) {
+      expect((await post(url)).status, url).toBe(404);
+    }
+    expect(opener.openImage).not.toHaveBeenCalled();
+    expect(opener.reveal).not.toHaveBeenCalled();
+  });
+
+  it('调不起系统程序时返回 500', async () => {
+    opener.openImage.mockRejectedValue(new Error('spawn explorer.exe ENOENT'));
+    const warn = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const res = await post(`/api/open/${ID.a}`);
+      expect(res.status).toBe(500);
+      expect(await res.json()).toEqual({ error: '服务器内部错误' });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('重新扫描后，新放进去的照片出现', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'pc-rescan-'));
+    const stateDir = `${dir}-state`;
+    const put = async (name: string, seconds: number) =>
+      writeFileSync(
+        path.join(dir, name),
+        await makeJpeg({ width: 320, height: 200, takenAt: wallClock(seconds), offset: '+08:00' }),
+      );
+    await put('a.jpg', 0);
+    const ownIndexer = createIndexer({
+      photoRoot: dir,
+      excludedDirs: [],
+      stateDir,
+      namespace: 'ns9',
+    });
+    const ownMarks = createMarks({ stateDir, namespace: 'ns9' });
+    const app = createApp({
+      namespace: 'ns9',
+      staticDir: dir,
+      indexer: ownIndexer,
+      marks: ownMarks,
+      apply: createApply({
+        indexer: ownIndexer,
+        marks: ownMarks,
+        photoRoot: dir,
+        outputDir: `${dir}-out`,
+      }),
+      opener: noopOpener(),
+      isHost: () => true,
+    });
+    try {
+      await ownIndexer.scan();
+      const rels = async () =>
+        ((await (await app.request('/api/photos')).json()) as { rel: string }[]).map((p) => p.rel);
+      expect(await rels()).toEqual(['a.jpg']);
+
+      await put('b.jpg', 5);
+      const res = await app.request('/api/rescan', { method: 'POST' });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ total: 2 });
+      expect(await rels()).toEqual(['a.jpg', 'b.jpg']);
+    } finally {
+      await ownIndexer.close();
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it('来自手机（局域网）时一律 403：不调程序，也不写文件', async () => {
+    host = false;
+    const cases: [string, unknown][] = [
+      [`/api/open/${ID.a}`, undefined],
+      [`/api/reveal/${ID.a}`, undefined],
+      ['/api/rescan', undefined],
+      ['/api/apply', { dryRun: false }],
+    ];
+    const photoCount = indexer.listPhotos().length;
+    for (const [url, body] of cases) {
+      const res = await post(url, body);
+      expect(res.status, url).toBe(403);
+      expect(await res.json(), url).toEqual({ error: '只能在电脑上做这个操作' });
+    }
+    expect(opener.openImage).not.toHaveBeenCalled();
+    expect(opener.reveal).not.toHaveBeenCalled();
+    // 照片一张没少（没有移动），标记也没变
+    expect(indexer.listPhotos()).toHaveLength(photoCount);
+    expect(existsSync(path.join(photos, 'a.jpg'))).toBe(true);
   });
 });
