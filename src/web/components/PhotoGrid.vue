@@ -168,10 +168,21 @@ function toggleGroup(key: string) {
 function open(tile: Tile) {
   emit('open', tile.photo, tile.group);
 }
+
+/** 把某一张照片滚到眼前并选中。大图关掉之后，网格接着停在刚看的那张上。 */
+function reveal(id: string): void {
+  const element = root.value?.querySelector<HTMLElement>(`[data-id="${id}"]`);
+  element?.scrollIntoView?.({ block: 'center' });
+  element?.focus({ preventScroll: true });
+}
+
+const root = ref<HTMLElement>();
+
+defineExpose({ toggleGroup, reveal });
 </script>
 
 <template>
-  <div class="photo-grid">
+  <div ref="root" class="photo-grid">
     <p v-if="photos.length === 0" class="empty">还没有照片。把照片放进照片目录，再点"重新扫描"。</p>
     <p v-else-if="sections.length === 0" class="empty">没有{{ FILTER_LABEL[filter] }}的照片。</p>
     <section v-for="section in sections" :key="section.key" class="session">
@@ -184,6 +195,7 @@ function open(tile: Tile) {
             type="button"
             class="tile"
             :class="{ focus: tile.photo.id === focusId }"
+            :data-id="tile.photo.id"
             :title="tile.photo.name"
             @click="open(tile)"
           >
