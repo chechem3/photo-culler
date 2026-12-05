@@ -1,12 +1,12 @@
 ---
 title: 出游照片筛选器
-summary: 本地网页应用：用网格和大图（可缩放到 100%）预览出游照片，键盘标记保留/删除，连续拍摄的相似照片自动归组，非破坏地导出筛选结果
+summary: 本地网页应用：用网格和大图（可缩放到 100%）预览出游照片，键盘标记保留/删除，连续拍摄的相似照片自动归组，结果落成"保留""待删除"文件夹
 status: Draft
 class: L
 type:
 language: zh
-packages: [server, web, test, scripts]
-requirements: [R1, R2, R3, R4, R5, R6]
+packages: [src/server, src/web, src/shared, test, scripts]
+requirements: [R1, R2, R3, R4, R5, R6, R7]
 tracker: pending
 mr:                   # gsw-ship 开完 MR/PR 后填链接
 ---
@@ -23,6 +23,13 @@ mr:                   # gsw-ship 开完 MR/PR 后填链接
 >
 > 最好情况下，可以帮我把这些照片做一些筛选，比如连续拍了好几张照片，将相似的景色放在一个组里面。
 
+同一天看过初稿后的反馈（原话）：
+
+> 1.在外部预览 是 在 web 预览，但是保留一个系统文件夹，文件的方式也同时保留
+> 2. 在这个项目里面，先放在当前目录下，这样可以快速地去调试和测试。等全部完成以后，照片也都按照我讲的方式用这个工具筛选完，到时候帮我推到我的 GitHub 主页里面
+> 3. 那你确认一下这个运行时ESM是什么东西？可以引入 web 框架，因为引入外部框架的话，会让这个代码维护变得更简单。你再检查，你再确认一下吧
+> 4. EXIF sharp 这两个是什么东西？
+
 来源：本会话（无外部链接）。照片在工作目录 `原始照片/DCIM/`（Fuji X100V JPG，624 张，8GB）。
 
 ## Ideas and options
@@ -30,13 +37,13 @@ mr:                   # gsw-ship 开完 MR/PR 后填链接
 - 在外部（聊天之外）自然地预览、放大查看照片
 - 筛选出需要保留的 / 可以删除或标记为不需要的
 - 连续拍了好几张时，把相似的景色放进一个组
+- 以网页预览为主，系统文件夹、文件的方式同时保留
+- 可以引入 web 框架，让代码维护更简单（这个人在 Vue、React、全栈框架里选了 Vue 3）
+- 先放在当前目录便于调试和测试；全部完成并筛完照片后，再推送到这个人的 GitHub
 
 ## Decision
 
-成稿时有两处是按建议答案定的，评审时请重点确认：
-
-1. 「在外部预览」= 在聊天之外的独立界面里看，所以做成本地网页应用（浏览器打开），另留一个"用系统看图软件打开原图"的快捷键兜底。
-2. 工具放在当前目录、和照片同处一个文件夹，通过配置指向照片目录；换一批照片时改配置即可复用。
+这个人的反馈已经全部落实：网页预览为主、文件方式并存，见"应用筛选与系统入口"；引入框架，见第 1 节；开发期留在当前目录、之后再推送，见"开发与发布安排"。
 
 ### 目标与边界
 
@@ -45,45 +52,57 @@ mr:                   # gsw-ship 开完 MR/PR 后填链接
 | R1 | 自然地预览、放大查看：网格 → 大图 → 缩放到 100% 看细节 |
 | R2 | 每张照片可标为保留 / 删除，刷新和重启后不丢，可按标记筛选 |
 | R3 | 连续拍摄的相似照片自动归为一组，灵敏度可调 |
-| R4 | 筛选结果落地：复制保留项、导出清单；可选把"删除"项移到待删除文件夹 |
+| R4 | 筛选结果落成真实的文件夹和文件：`保留/`、`待删除/`、清单，网页方式和文件方式并存 |
 | R5 | 可指向任意外部照片目录复用，不写死本次的目录 |
 | R6 | 原图安全：工具不修改、不物理删除原图 |
+| R7 | 可发布：仓库里只有代码和文档，照片、缓存、筛选结果都不入库 |
 
 不在本计划内：并排对比视图、星级评分、把标记写回 XMP、把跨时段的相似照片并进组、手机/平板访问、物理删除文件、JPEG 以外的格式（RAW、HEIC、视频）。
 
 ### 1. 形态与技术选型
 
-本地网页应用：一个 Node 进程同时提供图片/数据接口和静态页面，`npm start` 后自动打开浏览器 `http://127.0.0.1:8787`。
+本地网页应用：`npm install` 之后 `npm start`，启动一个 Node 进程，同时提供接口和打包好的页面，并自动打开浏览器 `http://127.0.0.1:8787`。按这个人的要求引入成熟框架，不再用零依赖的裸 JavaScript。
 
-| 项 | 选择 | 理由（均为本机实测） |
-|---|---|---|
-| 运行时 | Node.js 22、ESM、不引入 Web 框架 | 本机有 v22.22.3；Python 只有其它工具自带的 venv，不宜依赖 |
-| 图像处理 | `sharp` | 安装 24 秒；26MP JPG：缩略图约 120ms、1600px 预览约 160ms、全尺寸解码约 175ms |
-| EXIF | `exifreader` | 纯 JS；能读 X100V 的拍摄时间+时区、方向、曝光参数 |
-| 前端 | 原生 ES Modules + CSS，无构建步骤 | 页面单一，启动即用，免构建链 |
-| 测试 | `node:test` + 内置 `fetch`；界面走查用 browser-use | 零额外依赖 |
+| 项 | 选择 | 它是什么 | 理由 |
+|---|---|---|---|
+| 语言 | TypeScript，前后端统一 | 给 JavaScript 加上类型约束 | 数据结构和接口有类型，改错地方在编译期就报错 |
+| 前端框架 | Vue 3 + Vite | Vue 把界面写成一个个组件；Vite 负责开发时热更新和打包 | 这个人在三个方案里选了它；响应式、过渡、弹层都是自带的，不用再挑状态库 |
+| 后端框架 | Hono（`@hono/node-server`）+ zod | Hono 把 `/api/…` 请求分发给处理函数；zod 校验请求参数 | 轻量、TypeScript 优先；实测参数不合法时自动返回 400 |
+| 运行 | Node.js 22 + `tsx` | Node 是执行代码的程序；`tsx` 让它直接运行 `.ts` 文件，服务端不用单独编译 | 本机已有 v22.22.3 |
+| 图像处理 | `sharp` | Node 里读写、缩放、旋转图片的库 | 安装 24 秒；26MP JPG：缩略图约 120ms、1600px 预览约 160ms、全尺寸解码约 175ms |
+| EXIF 读取 | `exifreader` | 读取照片里由相机写入的拍摄信息的库 | 纯 JS；能读 X100V 的拍摄时间+时区、方向、曝光参数 |
+| 测试 | Vitest（+ `@vue/test-utils`、happy-dom） | 跑单元测试和组件测试 | 实测通过，含测试内调用 `sharp`、挂载 Vue 组件 |
+| 代码规范 | ESLint（typescript-eslint、eslint-plugin-vue）+ Prettier | ESLint 找出可疑写法，Prettier 统一格式 | 实测通过 |
+
+以上选型 2026-12-05 在本机用临时目录里的最小工程实测过：依赖安装约 2.5 分钟，类型检查 3 秒，打包 0.14 秒，页面和静态资源响应 2–6 毫秒，测试与代码规范检查全部通过。
+
+版本约束：TypeScript 取 6.0.x，不用最新的 7.0，因为 typescript-eslint 目前只支持到 6.0。
 
 ### 2. 目录与配置
 
 ```
 <项目根>/
-  package.json   README.md   photo-culler.config.json
-  server/   index.js  config.js  api.js  indexer.js  similarity.js  marks.js  apply.js  opener.js
-  web/      index.html  app.css  app.js  grid.js  lightbox.js
-  test/     *.test.js
-  scripts/  acceptance.mjs
-  原始照片/   筛选结果/   .photo-culler/        # 三者都不进 git
+  package.json  tsconfig.json  vite.config.ts  eslint.config.mjs  photo-culler.config.json  README.md
+  src/
+    server/   index.ts  config.ts  app.ts  indexer.ts  similarity.ts  marks.ts  apply.ts  opener.ts
+    web/      main.ts  App.vue  components/（网格、大图预览、应用对话框等）
+    shared/   types.ts（接口的数据类型）  constants.ts（阈值、会话间隔等）
+  test/      *.test.ts
+  scripts/   acceptance.ts
+  dist/                                              # 构建产物
+  原始照片/   筛选结果/   .photo-culler/   node_modules/   # 这几项都不进 git
 ```
 
 - 默认配置：`photoRoot: "原始照片"`、`outputDir: "筛选结果"`、`stateDir: ".photo-culler"`、`port: 8787`。命令行 `--root <目录> --out <目录> --port <端口> --no-open` 可覆盖（R5）。
 - `.photo-culler/` 里分两样：`cache/`（索引、缩略图、预览图，可随时删掉重建）和 `marks/`（标记，独立于缓存，清缓存不丢标记）。两者按 `photoRoot` 绝对路径的哈希分名字空间，换目录互不串。
 - 启动校验：`outputDir`、`stateDir` 不得位于 `photoRoot` 之内，否则报错退出（R6）。
+- 常用命令：`npm run dev` 同时启动接口（改动自动重启）和页面（热更新），调试用；`npm run build` 做类型检查并打包到 `dist/`；`npm start` 单进程运行并在浏览器打开（没有构建产物时先自动构建）；`npm test`、`npm run lint`、`npm run check` 分别是测试、代码规范、验收。
 
 ### 3. 索引与图片接口
 
 - 扫描 `photoRoot` 下 `.jpg`、`.jpeg`（递归、不分大小写），始终排除 `outputDir` 与 `stateDir`；其它格式忽略并计数。
 - 每张照片的 id = 相对路径 SHA-1 的前 16 位。接口只认 id，不接受任何路径（R6）。
-- 元数据：拍摄时间 = `DateTimeOriginal` + `OffsetTimeOriginal`，缺失时退回文件修改时间并标注 `timeSource`；另有宽、高、方向、曝光时间、光圈、ISO。
+- 元数据：拍摄时间 = EXIF 的 `DateTimeOriginal` + `OffsetTimeOriginal`，缺失时退回文件修改时间并标注 `timeSource`；另有宽、高、方向、曝光时间、光圈、ISO。
 - 派生图：缩略图长边 480px、预览图长边 1600px，都保持比例、按 EXIF 方向转正，JPEG 质量 82 / 85，存入缓存。
 - 相似度特征：转正后解码到长边 ≤ 640px、灰度、面积平均成 16×16，共 256 字节。
 - 增量：按"相对路径 + 大小 + 修改时间"判断新增 / 变更 / 消失，启动时先加载旧索引再后台补齐。
@@ -99,9 +118,12 @@ mr:                   # gsw-ship 开完 MR/PR 后填链接
 | `GET /api/photos/:id/similar?threshold=0.85&limit=8` | `[{id, score}]`，不限时间的相似照片，排除同组 |
 | `GET /img/thumb/:id`、`GET /img/preview/:id`、`GET /img/original/:id` | JPEG；id 不在索引内返回 404 |
 | `GET /api/marks`、`POST /api/marks` | `{marks: {id: "keep" 或 "reject"}}`；POST 体 `{ids, mark}`，`mark` 为 `null` 表示取消标记 |
-| `POST /api/apply` | 体 `{copyKeeps, moveRejects, dryRun}`，返回 `{copied, moved, skipped, errors}` |
+| `POST /api/apply` | 体 `{keepMode: "copy" 或 "move", moveRejects, dryRun}`，返回 `{copied, moved, skipped, errors}` |
 | `POST /api/open/:id` | 用系统默认看图程序打开原图（Windows：`explorer.exe <路径>`） |
+| `POST /api/reveal/:id` | 在资源管理器里定位到原图（Windows：`explorer.exe /select,<路径>`） |
 | `POST /api/rescan` | 重新扫描（照片有增减后用） |
+
+参数不合法一律返回 400。
 
 ### 4. 相似分组
 
@@ -132,18 +154,28 @@ mr:                   # gsw-ship 开完 MR/PR 后填链接
 └───────────────────────────────────────────────────────────────┘
 点开后是全屏大图：DSCF7220.JPG · 17:05 · f/2 1/250 ISO640 · 212/624
   组内 3 张: [▣][▣●][▣]      相似照片（其它时段）: [▣][▣]
-  [保留 P] [删除 X] [100%] [系统看图软件打开 O]
+  [保留 P] [删除 X] [100%] [系统看图软件打开 O] [定位文件 Shift+O]
 ```
 
 - 网格：按会话分段，标题是日期、时间段和张数。缩略图默认 200px 宽（可调 120–320），保持原比例不裁切，进入视口才加载。
 - 组的显示：组的封面加角标 `×N`；组里已有"保留"的那张就用它当封面并带 ✓。点封面进入大图并定位到该组；封面角上的小箭头可在网格里展开、收起成员。
 - 大图：先出 1600px 预览。滚轮以鼠标位置为中心缩放，双击在"适应窗口"和 100% 之间切换，可拖动平移，最大 400%。屏幕上的显示尺寸超过预览图的像素数、或按 `1` 时才加载原图（R1）。在同一组内翻看时保留缩放位置，方便比较同一处细节；翻到组外回到"适应窗口"。
 - 标记角标在网格和大图里都有，顶部实时计数，可只看"未标记 / 保留 / 删除"（R2）。
-- 应用筛选（R4、R6）：点"应用筛选…"弹出确认框，先"预览（不写入）"列出将复制、移动的清单，再"执行"。
-  - 默认勾选：把"保留"复制到 `筛选结果/保留/`，保留原文件名（重名时加父目录名前缀）和修改时间。
-  - 默认不勾选：把"删除"移动到 `筛选结果/待删除/`，只在同一磁盘内移动，勾选后需再确认一次。
-  - 始终导出 `筛选结果/筛选清单.csv`（文件、拍摄时间、标记；UTF-8 带 BOM）。
-  - 工具没有物理删除动作。
+
+### 应用筛选与系统入口
+
+网页里标完之后，点"应用筛选…"弹出确认框，先"预览（不写入）"列出将复制、移动的清单，再"执行"。执行后得到三个真实的文件，可以直接在资源管理器里继续用（R4）：
+
+- `筛选结果/保留/`：所有"保留"的照片。默认是复制过来，保留原文件名（重名时加父目录名前缀）和修改时间；也可以改成"移动"。
+- `筛选结果/待删除/`：所有"删除"的照片，默认移到这里。只在同一磁盘内移动，随时可以移回。
+- `筛选结果/筛选清单.csv`：文件、拍摄时间、标记；UTF-8 带 BOM。
+
+工具没有物理删除动作。"待删除"里的照片由这个人自己在资源管理器里处理（R6）。
+
+两个系统入口，方便和文件方式来回切换：
+
+- `O`：用系统默认看图程序打开当前原图。
+- `Shift+O`：在资源管理器里定位到当前文件。
 
 | 快捷键 | 作用 | 快捷键 | 作用 |
 |---|---|---|---|
@@ -151,44 +183,62 @@ mr:                   # gsw-ship 开完 MR/PR 后填链接
 | `Enter` / `Esc` | 打开 / 关闭大图 | `Shift+P` | 只留这张：当前标保留，组内其余标删除 |
 | 滚轮、`+` `-` | 缩放 | `Shift+X` | 整组标删除 |
 | `0` / `1` | 适应窗口 / 100% | `G` | 展开或收起当前组 |
-| `O` | 用系统看图软件打开原图 | `?` | 快捷键帮助 |
+| `O` / `Shift+O` | 系统看图软件打开 / 资源管理器定位 | `?` | 快捷键帮助 |
 
 焦点在按钮或滑块上时，方向键不翻图。
 
-### 6. 安全边界（R6）
+### 6. 安全边界（R6、R7）
 
 - 只监听 `127.0.0.1`，局域网访问不到。
 - 所有接口只认索引内的 id；`outputDir`、`stateDir` 不得在照片目录内。
 - 写盘只发生在 `outputDir` 和 `stateDir`。标记文件原子写（先写临时文件再改名）。
 - `POST /api/apply` 默认 `dryRun: true`，必须显式传 `false` 才写盘。
+- `.gitignore` 排除照片目录、`筛选结果/`、`.photo-culler/`、`dist/`、`node_modules/`；验收里有一条专门核对仓库内没有任何照片。
+
+### 开发与发布安排
+
+- 开发期间工具就放在当前目录，和照片同一个文件夹，直接拿这 624 张调试和测试。
+- 等工具全部完成、这个人也用它把照片筛完之后，再配置远端并推送到这个人的 GitHub。推送时只有代码和文档，照片不跟着走（R7）。
+
+### 名词解释
+
+- 运行时：真正执行代码的程序，这里指 Node.js（版本 22）。
+- ESM：JavaScript 官方的模块写法，用文件里的 `import` / `export` 把代码拆成多个文件，对应旧写法 `require`。用了 TypeScript 和 Vite 之后默认就是它，不需要额外设置。
+- TypeScript：带类型标注的 JavaScript，写错变量名、传错参数会在编译时报错，而不是运行时才出问题。
+- EXIF：相机写进照片文件里的拍摄信息，比如拍摄时间、照片方向、光圈、快门、ISO。本工具用它来排序和分段，并据此把竖拍的照片转正。
+- sharp：Node 里处理图片的库，负责把 8–17MB 的原图缩成缩略图和预览图。
+- zod、Vitest、ESLint、Prettier：分别负责校验请求参数、跑测试、找可疑代码、统一代码格式。
 
 ## Acceptance checks
 
 | ID | 检查 | 期望结果 |
 |---|---|---|
-| AC-1 | `npm test` | 全部通过：索引器（扫描、增量、排除目录、拍摄时间回退）、相似度与分组、标记、应用筛选、接口的非法输入 |
-| AC-2 | `npm run check`：清掉缓存后启动，轮询 `/api/progress` | 从启动到 `/api/photos` 返回非空数组不超过 3 秒；索引 5 分钟内 `done: true`；`total` 等于 `原始照片` 里的 JPG 数（当前 624） |
-| AC-3 | `GET /api/photos`、`GET /api/sessions` | 624 条、按拍摄时间升序、全部 6240×4160；8 个会话，张数依次为 25 / 22 / 62 / 34 / 46 / 7 / 326 / 102 |
-| AC-4 | 取 DSCF7001、DSCF7094、DSCF7483 的缩略图、预览图、原图三个接口 | 均 200 且为 `image/jpeg`；原图 `Content-Length` 等于原文件大小；DSCF7094（方向标记为 8）的缩略图和预览图是竖向；缓存命中时缩略图响应不超过 20ms |
-| AC-5 | `GET /api/groups?threshold=0.85` | 组数 65–78、入组 180–205 张（实测 71 / 193）；DSCF7220 与 DSCF7222 同组；DSCF7120 与 DSCF7123 同组（中间隔两张）；DSCF6745 与 DSCF6746 不同组 |
-| AC-6 | 同上，阈值 0.92 与 0.72 | 0.92：45–57 组、110–135 张（实测 51 / 125）；0.72：88–100 组、280–315 张（实测 94 / 297） |
-| AC-7 | `GET /api/photos/<DSCF7238 的 id>/similar?threshold=0.85` | 含 DSCF7283 和 DSCF7466；这三张两两不同组 |
-| AC-8 | `POST /api/marks` 标 3 张保留、1 张删除，重启服务后 `GET /api/marks`；再 POST `mark: "delete"` | 重启后 4 条标记一致；非法值返回 400，标记文件内容不变 |
-| AC-9 | 临时照片目录（4 张合成 JPG）加临时输出目录：3 张保留、1 张删除，`POST /api/apply` 先 `dryRun: true` 再 `false` | 预览返回 3 张待复制且不写盘；执行后 `保留/` 有 3 个文件，大小与修改时间同原文件；`筛选清单.csv` 有 4 行数据；不产生 `待删除/` |
-| AC-10 | 同上目录，`moveRejects: true` 执行后把文件移回原处并 `POST /api/rescan` | 只有那 1 张"删除"照片进了 `待删除/`，其余原图路径不变；没有任何文件被物理删除；移回后它的标记仍是"删除" |
-| AC-11（预期 FAIL 用例） | 非法输入：`GET /img/original/..%2Fpackage.json`、`POST /api/open/<不存在的 id>`、把输出目录配到照片目录内后启动 | 全部被拒绝（404 / 404 / 启动报错），不读出文件、不调起程序、不写任何文件 |
-| AC-12 | `npm run check` 运行前后对比 `原始照片` | 文件数与总字节数完全一致 |
-| AC-13 | 浏览器走查（browser-use，按 README 的操作清单） | 网格 3 秒内开始出图并可滚动；`←` `→` 翻图；滚轮放大到 100% 后拖动流畅；`P` / `X` 后角标和计数即时更新并跳到下一张；切换三档灵敏度后组的角标数量随之变化；组封面能展开成员；`O` 调起系统看图程序打开当前原图 |
+| AC-1 | `npm run lint`、`npm run build` | 都通过（代码规范、类型检查、打包） |
+| AC-2 | `npm test` | 全部通过：索引器（扫描、增量、排除目录、拍摄时间回退）、相似度与分组、标记、应用筛选、接口的非法输入 |
+| AC-3 | `npm start` 后访问 `http://127.0.0.1:8787/` | 页面返回 200 且为 HTML；`/api/health` 返回 `{ok: true}` |
+| AC-4 | `npm run check`：清掉缓存后启动，轮询 `/api/progress` | 从启动到 `/api/photos` 返回非空数组不超过 3 秒；索引 5 分钟内 `done: true`；`total` 等于 `原始照片` 里的 JPG 数（当前 624） |
+| AC-5 | `GET /api/photos`、`GET /api/sessions` | 624 条、按拍摄时间升序、全部 6240×4160；8 个会话，张数依次为 25 / 22 / 62 / 34 / 46 / 7 / 326 / 102 |
+| AC-6 | 取 DSCF7001、DSCF7094、DSCF7483 的缩略图、预览图、原图三个接口 | 均 200 且为 `image/jpeg`；原图 `Content-Length` 等于原文件大小；DSCF7094（方向标记为 8）的缩略图和预览图是竖向；缓存命中时缩略图响应不超过 20ms |
+| AC-7 | `GET /api/groups?threshold=0.85` | 组数 65–78、入组 180–205 张（实测 71 / 193）；DSCF7220 与 DSCF7222 同组；DSCF7120 与 DSCF7123 同组（中间隔两张）；DSCF6745 与 DSCF6746 不同组 |
+| AC-8 | 同上，阈值 0.92 与 0.72 | 0.92：45–57 组、110–135 张（实测 51 / 125）；0.72：88–100 组、280–315 张（实测 94 / 297） |
+| AC-9 | `GET /api/photos/<DSCF7238 的 id>/similar?threshold=0.85` | 含 DSCF7283 和 DSCF7466；这三张两两不同组 |
+| AC-10 | `POST /api/marks` 标 3 张保留、1 张删除，重启服务后 `GET /api/marks`；再 POST `mark: "delete"` | 重启后 4 条标记一致；非法值返回 400，标记文件内容不变 |
+| AC-11 | 临时照片目录（5 张合成 JPG）加临时输出目录：3 张保留、2 张删除，`POST /api/apply` 用默认参数（复制保留、移动删除）先 `dryRun: true` 再 `false` | 预览返回 3 张待复制、2 张待移动，且不写盘；执行后 `保留/` 有 3 个文件，大小和修改时间同原文件，原位置这 3 张仍在；`待删除/` 有 2 个文件，原位置这 2 张已不在；`筛选清单.csv` 有 5 行数据 |
+| AC-12 | 同上目录改用 `keepMode: "move"` 执行，再把文件移回原处并 `POST /api/rescan` | 3 张保留照片进了 `保留/`，原位置不再有；没有任何文件被物理删除；移回后标记与原来一致 |
+| AC-13（预期 FAIL 用例） | 非法输入：`GET /img/original/..%2Fpackage.json`、`POST /api/open/<不存在的 id>`、`POST /api/reveal/<不存在的 id>`、`GET /api/groups?threshold=abc`、把输出目录配到照片目录内后启动 | 全部被拒绝（404 / 404 / 404 / 400 / 启动报错），不读出文件、不调起程序、不写任何文件 |
+| AC-14 | `npm run check` 运行前后对比 `原始照片` | 文件数与总字节数完全一致 |
+| AC-15 | `git ls-files` | 不含任何 `.jpg`、`.jpeg`，也不含 `原始照片/`、`筛选结果/`、`.photo-culler/`、`dist/`、`node_modules/` 下的文件 |
+| AC-16 | 浏览器走查（browser-use，按 README 的操作清单） | 网格 3 秒内开始出图并可滚动；`←` `→` 翻图；滚轮放大到 100% 后拖动流畅；`P` / `X` 后角标和计数即时更新并跳到下一张；切换三档灵敏度后组的角标数量随之变化；组封面能展开成员；`O` 调起系统看图程序打开当前原图；`Shift+O` 在资源管理器里定位到当前文件 |
 
 ## Steps
 
-1. 脚手架：`package.json`（ESM，`start` / `test` / `check` 脚本，依赖 `sharp`、`exifreader`）、`.gitignore`、`photo-culler.config.json`、配置加载与校验、只监听 127.0.0.1 的静态服务与 `/api/health`、启动后打开浏览器。
+1. 脚手架（按第 1 节的选型）：`package.json` 与各项配置、`.gitignore`、`photo-culler.config.json`、配置加载与校验、Hono 服务骨架（只监听 127.0.0.1、托管 `dist/`、`/api/health`），以及 `dev` / `build` / `start` / `test` / `lint` / `check` 六个命令。
 2. 索引器与图片接口（R1、R5）：扫描与增量、EXIF、特征、缩略图和预览图缓存、后台队列与按需优先，以及 `/api/progress`、`/api/photos`、`/api/sessions` 和三个图片接口。测试用 `sharp` 生成的合成 JPG（含一张方向为 8 的）。
-3. 相似度与分组（R3）：`server/similarity.js` 写成纯函数（NCC、60 秒候选、连通分量、跨度切分、相似照片查询），接 `/api/groups` 与 `/api/photos/:id/similar`。测试覆盖阈值边界、非相邻连通、跨时段不进组。
+3. 相似度与分组（R3）：`src/server/similarity.ts` 写成纯函数（NCC、60 秒候选、连通分量、跨度切分、相似照片查询），接 `/api/groups` 与 `/api/photos/:id/similar`。测试覆盖阈值边界、非相邻连通、跨时段不进组。
 4. 网格界面（R1、R3）：会话分段、懒加载缩略图、组封面与角标、展开成员、按标记筛选、切换灵敏度、缩略图大小。
-5. 大图预览（R1）：预览图到原图的按需加载、缩放与平移、键盘导航、组内胶片条、相似照片条、组内保留缩放位置、`O` 外部打开。
-6. 标记（R2）：`server/marks.js` 原子写且独立于缓存、`/api/marks`、网格与大图的角标和计数、快捷键、标记后自动跳下一张。
-7. 应用筛选（R4、R6）：`server/apply.js` 的预览、复制、移动、导出清单，`/api/apply`，确认对话框。测试覆盖预览不写盘、复制结果一致、移动可逆、非法目标被拒。
-8. 验收与文档：`scripts/acceptance.mjs` 对应 AC-2 到 AC-12，`README.md` 写启动方式、换照片目录、快捷键和浏览器走查清单（AC-13）。
+5. 大图预览（R1）与系统入口：预览图到原图的按需加载、缩放与平移、键盘导航、组内胶片条、相似照片条、组内保留缩放位置，以及 `O` 和 `Shift+O`。
+6. 标记（R2）：`src/server/marks.ts` 原子写且独立于缓存、`/api/marks`、网格与大图的角标和计数、快捷键、标记后自动跳下一张。
+7. 应用筛选（R4、R6）：`src/server/apply.ts` 的预览、复制、移动、导出清单，`/api/apply`，确认对话框。测试覆盖预览不写盘、复制与移动结果一致、移动可逆、非法目标被拒。
+8. 验收与文档：`scripts/acceptance.ts` 对应 AC-4 到 AC-15，`README.md` 写安装、开发与使用方式、换照片目录、快捷键和浏览器走查清单（AC-16）。
 
 ## Result
