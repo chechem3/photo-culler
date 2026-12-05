@@ -6,6 +6,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { Config } from '../src/server/config';
 import { startServer, type RunningServer } from '../src/server/server';
 import { namespace } from '../src/server/storage';
+import { makeJpeg, wallClock } from './fixtures';
 
 let tmp: string;
 let dist: string;
@@ -91,6 +92,57 @@ describe('startServer', () => {
   it('端口被占用时报错并说明原因', async () => {
     const first = await start();
     await expect(start({ port: first.port })).rejects.toThrow(/被占用/);
+  });
+
+  it('启动后在后台扫描照片目录，照片接口和图片接口可用', async () => {
+    const jpeg = await makeJpeg({
+      width: 320,
+      height: 200,
+      takenAt: wallClock(0),
+      offset: '+08:00',
+    });
+    writeFileSync(path.join(tmp, 'photos', 'a.jpg'), jpeg);
+    const server = await start();
+
+    // 扫描要一小会儿：等到照片列表出来为止
+    let list: { id: string; rel: string }[] = [];
+    for (let i = 0; i < 200 && list.length === 0; i++) {
+      list = (await (await fetch(`${server.url}api/photos`)).json()) as typeof list;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(list.map((photo) => photo.rel)).toEqual(['a.jpg']);
+
+    const thumb = await fetch(`${server.url}img/thumb/${list[0]!.id}`);
+    expect(thumb.status).toBe(200);
+    expect(thumb.headers.get('content-type')).toBe('image/jpeg');
+    expect(Number(thumb.headers.get('content-length'))).toBeGreaterThan(0);
+
+    const original = await fetch(`${server.url}img/original/${list[0]!.id}`);
+    expect(original.headers.get('content-length')).toBe(String(jpeg.length));
+    expect(Buffer.from(await original.arrayBuffer()).equals(jpeg)).toBe(true);
+  });
+
+  it('输出目录和状态目录即使放进照片目录里，也不会被当成照片', async () => {
+    const jpeg = await makeJpeg({
+      width: 320,
+      height: 200,
+      takenAt: wallClock(0),
+      offset: '+08:00',
+    });
+    writeFileSync(path.join(tmp, 'photos', 'a.jpg'), jpeg);
+    mkdirSync(path.join(tmp, 'photos', 'out'));
+    writeFileSync(path.join(tmp, 'photos', 'out', 'x.jpg'), jpeg);
+    const server = await start({
+      outputDir: path.join(tmp, 'photos', 'out'),
+      stateDir: path.join(tmp, 'photos', 'state'),
+    });
+
+    let list: { rel: string }[] = [];
+    for (let i = 0; i < 200 && list.length === 0; i++) {
+      list = (await (await fetch(`${server.url}api/photos`)).json()) as typeof list;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(list.map((photo) => photo.rel)).toEqual(['a.jpg']);
   });
 
   it('不依赖当前工作目录', async () => {

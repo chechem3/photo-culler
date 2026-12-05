@@ -1,8 +1,21 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import sharp from 'sharp';
+import type { Hono } from 'hono';
+import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createApp, defaultStaticDir } from '../src/server/app';
+import { createIndexer, type Indexer } from '../src/server/indexer';
+import { photoId } from '../src/server/storage';
+import { expectedTakenAt, makeJpeg, settled, wallClock } from './fixtures';
 
 let dist: string;
 
@@ -19,7 +32,16 @@ afterEach(() => {
   rmSync(dist, { recursive: true, force: true });
 });
 
-const make = () => createApp({ namespace: 'ns123', staticDir: dist });
+/** 一个没扫描过任何照片的索引器：给只关心页面托管的用例用 */
+const emptyIndexer = () =>
+  createIndexer({
+    photoRoot: path.join(dist, 'no-photos'),
+    excludedDirs: [],
+    stateDir: path.join(dist, 'no-state'),
+    namespace: 'ns123',
+  });
+
+const make = () => createApp({ namespace: 'ns123', staticDir: dist, indexer: emptyIndexer() });
 
 describe('健康检查', () => {
   it('返回名字空间、是否电脑端、局域网是否开启', async () => {
@@ -77,6 +99,7 @@ describe('托管打包后的页面', () => {
     const res = await createApp({
       namespace: 'ns123',
       staticDir: path.join(dist, 'missing'),
+      indexer: emptyIndexer(),
     }).request('/');
     expect(res.status).toBe(503);
     expect(await res.text()).toMatch(/npm run build/);
@@ -97,9 +120,264 @@ describe('接口的兜底', () => {
   });
 
   it('处理过程出错时返回 500 的 JSON，不把内部细节漏给页面', async () => {
-    const app = createApp({ namespace: 'ns123', staticDir: dist, debugError: true });
+    const app = createApp({
+      namespace: 'ns123',
+      staticDir: dist,
+      indexer: emptyIndexer(),
+      debugError: true,
+    });
     const res = await app.request('/api/__boom');
     expect(res.status).toBe(500);
     expect(await res.json()).toEqual({ error: '服务器内部错误' });
+  });
+});
+
+// ---- 带真实照片的接口 ----
+
+let photos: string;
+let state: string;
+let cache: string;
+let indexer: Indexer;
+let photoApp: Hono;
+
+/** 这组照片里各个文件的名字和 id */
+const ID = {
+  a: photoId('a.jpg'),
+  b: photoId('b.jpg'),
+  c: photoId('c.jpg'),
+  e: photoId('nested/e.jpg'),
+  d: photoId('d.jpg'),
+  f: photoId('f.jpg'),
+  p: photoId('p.jpg'),
+};
+
+beforeAll(async () => {
+  photos = mkdtempSync(path.join(tmpdir(), 'pc-app-photos-'));
+  state = path.join(photos, '..', `${path.basename(photos)}-state`);
+  cache = path.join(state, 'cache', 'ns123');
+  const put = async (
+    rel: string,
+    options: {
+      seconds: number;
+      pattern: 'flat' | 'grid' | 'stripes' | 'checker';
+      orientation?: number;
+    },
+  ) => {
+    const file = path.join(photos, rel);
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(
+      file,
+      await makeJpeg({
+        width: 320,
+        height: 200,
+        pattern: options.pattern,
+        orientation: options.orientation,
+        takenAt: wallClock(options.seconds),
+        offset: '+08:00',
+      }),
+    );
+  };
+  await put('a.jpg', { seconds: 0, pattern: 'grid' });
+  await put('b.jpg', { seconds: 10, pattern: 'grid' }); // 和 a 同一幅：一组
+  await put('c.jpg', { seconds: 20, pattern: 'checker' });
+  await put('nested/e.jpg', { seconds: 30, pattern: 'stripes' });
+  await put('d.jpg', { seconds: 3600, pattern: 'grid' }); // 和 a 一样，但隔了 1 小时
+  await put('f.jpg', { seconds: 5400, pattern: 'grid' });
+  await put('p.jpg', { seconds: 7200, pattern: 'stripes', orientation: 8 }); // 竖着拍的
+
+  indexer = createIndexer({
+    photoRoot: photos,
+    excludedDirs: [],
+    stateDir: state,
+    namespace: 'ns123',
+  });
+  photoApp = createApp({
+    namespace: 'ns123',
+    staticDir: path.join(photos, '..', 'no-dist'),
+    indexer,
+  });
+  await indexer.scan();
+  await settled(indexer);
+}, 60_000);
+
+afterAll(async () => {
+  await indexer?.close();
+  rmSync(photos, { recursive: true, force: true });
+  rmSync(state, { recursive: true, force: true });
+});
+
+const getJson = async (url: string) => (await photoApp.request(url)).json();
+
+describe('GET /api/progress', () => {
+  it('报告每一步的数量，后台做完后 done 为 true', async () => {
+    expect(await getJson('/api/progress')).toEqual({
+      total: 7,
+      indexed: 7,
+      thumbs: 7,
+      previews: 7,
+      failed: 0,
+      done: true,
+    });
+  });
+});
+
+describe('GET /api/photos', () => {
+  it('按拍摄时间排好，带上页面上要用的信息，不带相似度特征', async () => {
+    const list = await getJson('/api/photos');
+    expect(list.map((p: { id: string }) => p.id)).toEqual([
+      ID.a,
+      ID.b,
+      ID.c,
+      ID.e,
+      ID.d,
+      ID.f,
+      ID.p,
+    ]);
+    expect(list[0]).toEqual({
+      id: ID.a,
+      rel: 'a.jpg',
+      name: 'a.jpg',
+      size: statSync(path.join(photos, 'a.jpg')).size,
+      mtimeMs: statSync(path.join(photos, 'a.jpg')).mtimeMs,
+      width: 320,
+      height: 200,
+      orientation: 1,
+      takenAt: expectedTakenAt(0),
+      timeSource: 'exif',
+      exif: { exposureTime: 1 / 60, fNumber: 2, iso: 640 },
+    });
+    const nested = list.find((p: { rel: string }) => p.rel === 'nested/e.jpg');
+    expect(nested.name).toBe('e.jpg');
+    expect(list[6]).toMatchObject({ orientation: 8, width: 320, height: 200 });
+  });
+});
+
+describe('GET /api/sessions', () => {
+  it('相邻两张隔超过 20 分钟就另起一段', async () => {
+    expect(await getJson('/api/sessions')).toEqual([
+      { start: expectedTakenAt(0), end: expectedTakenAt(30), count: 4 },
+      { start: expectedTakenAt(3600), end: expectedTakenAt(3600), count: 1 },
+      { start: expectedTakenAt(5400), end: expectedTakenAt(5400), count: 1 },
+      { start: expectedTakenAt(7200), end: expectedTakenAt(7200), count: 1 },
+    ]);
+  });
+});
+
+describe('GET /api/groups', () => {
+  it('默认按 0.85 分组，只返回两张及以上的组', async () => {
+    expect(await getJson('/api/groups')).toEqual([[ID.a, ID.b]]);
+  });
+
+  it('阈值可以指定', async () => {
+    expect(await getJson('/api/groups?threshold=0.92')).toEqual([[ID.a, ID.b]]);
+    expect(await getJson('/api/groups?threshold=0.72')).toEqual([[ID.a, ID.b]]);
+  });
+
+  it('阈值不是数字、或者超出 -1 到 1 时返回 400', async () => {
+    for (const value of ['abc', '1.5', '-2', '']) {
+      const res = await photoApp.request(`/api/groups?threshold=${value}`);
+      expect(res.status, value).toBe(400);
+      expect((await res.json()).error).toBe('参数不合法');
+    }
+  });
+});
+
+describe('GET /api/photos/:id/similar', () => {
+  it('给出不限时间的相似照片，同组的除外', async () => {
+    const result = (await getJson(`/api/photos/${ID.a}/similar`)) as {
+      id: string;
+      score: number;
+    }[];
+    expect(result.map((item) => item.id)).toEqual([ID.d, ID.f]);
+    for (const item of result) {
+      expect(item.score).toBeCloseTo(1, 5);
+    }
+  });
+
+  it('遵守数量上限', async () => {
+    const result = await getJson(`/api/photos/${ID.a}/similar?limit=1`);
+    expect(result).toHaveLength(1);
+    for (const value of ['0', '101', 'abc', '1.5', '']) {
+      expect((await photoApp.request(`/api/photos/${ID.a}/similar?limit=${value}`)).status).toBe(
+        400,
+      );
+    }
+  });
+
+  it('id 不在索引内时返回 404', async () => {
+    const res = await photoApp.request(`/api/photos/${photoId('nope.jpg')}/similar`);
+    expect(res.status).toBe(404);
+  });
+});
+
+describe('图片接口', () => {
+  const sizeOf = async (res: Response) => {
+    const meta = await sharp(Buffer.from(await res.arrayBuffer())).metadata();
+    return { width: meta.width, height: meta.height };
+  };
+
+  it('缩略图是 JPEG，带版本号时长期缓存，不带时每次向服务器确认', async () => {
+    const res = await photoApp.request(`/img/thumb/${ID.a}?v=123`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toBe('image/jpeg');
+    expect(res.headers.get('cache-control')).toContain('immutable');
+    const body = Buffer.from(await res.arrayBuffer());
+    expect(Number(res.headers.get('content-length'))).toBe(body.length);
+    expect([...body.subarray(0, 2)]).toEqual([0xff, 0xd8]);
+    expect(await sizeOf(new Response(body))).toEqual({ width: 320, height: 200 });
+
+    const plain = await photoApp.request(`/img/thumb/${ID.a}`);
+    expect(plain.headers.get('cache-control')).toBe('no-cache');
+  });
+
+  it('竖着拍的照片（方向 8）缩略图和预览图都是竖向的', async () => {
+    const thumb = await photoApp.request(`/img/thumb/${ID.p}`);
+    const preview = await photoApp.request(`/img/preview/${ID.p}`);
+    expect(await sizeOf(thumb)).toEqual({ width: 200, height: 320 });
+    expect(await sizeOf(preview)).toEqual({ width: 200, height: 320 });
+  });
+
+  it('预览图默认是 1600 的那一级，也可以要 3200 的', async () => {
+    const small = await photoApp.request(`/img/preview/${ID.a}`);
+    expect(small.status).toBe(200);
+    expect(small.headers.get('content-type')).toBe('image/jpeg');
+    expect(existsSync(path.join(cache, 'previews', `${ID.a}-3200.jpg`))).toBe(false);
+
+    const large = await photoApp.request(`/img/preview/${ID.a}?size=3200`);
+    expect(large.status).toBe(200);
+    expect(existsSync(path.join(cache, 'previews', `${ID.a}-3200.jpg`))).toBe(true);
+  });
+
+  it('预览图的尺寸不是 1600 或 3200 时返回 400', async () => {
+    for (const value of ['123', 'abc', '1600.0', '']) {
+      const res = await photoApp.request(`/img/preview/${ID.a}?size=${value}`);
+      expect(res.status, value).toBe(400);
+    }
+  });
+
+  it('原图原样返回，Content-Length 等于文件大小', async () => {
+    const res = await photoApp.request(`/img/original/${ID.e}`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toBe('image/jpeg');
+    const file = path.join(photos, 'nested', 'e.jpg');
+    expect(res.headers.get('content-length')).toBe(String(statSync(file).size));
+    expect(Buffer.from(await res.arrayBuffer()).equals(readFileSync(file))).toBe(true);
+  });
+
+  it('id 不在索引内时返回 404，不读任何文件', async () => {
+    for (const kind of ['thumb', 'preview', 'original']) {
+      const res = await photoApp.request(`/img/${kind}/${photoId('nope.jpg')}`);
+      expect(res.status, kind).toBe(404);
+      expect(await res.json()).toEqual({ error: '没有这张照片' });
+    }
+  });
+
+  it('路径穿越拿不到照片目录以外的文件', async () => {
+    for (const kind of ['thumb', 'preview', 'original']) {
+      const res = await photoApp.request(`/img/${kind}/..%2F..%2Fpackage.json`);
+      expect(res.status, kind).toBe(404);
+    }
+    const res = await photoApp.request(`/img/original/${ID.a}/../../package.json`);
+    expect(res.status).toBe(404);
   });
 });

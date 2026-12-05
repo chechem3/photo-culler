@@ -13,10 +13,9 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { Progress } from '../src/shared/types';
 import { createIndexer, type Indexer } from '../src/server/indexer';
 import { photoId } from '../src/server/storage';
-import { makeCorruptFile, makeJpeg } from './fixtures';
+import { expectedTakenAt, makeCorruptFile, makeJpeg, settled, wallClock } from './fixtures';
 
 let root: string;
 let state: string;
@@ -36,15 +35,6 @@ afterEach(async () => {
   rmSync(root, { recursive: true, force: true });
   rmSync(state, { recursive: true, force: true });
 });
-
-/** 拍摄时间都按 +08:00 记：第 0 秒是当地 2026-12-04 16:00:00 */
-const WALL0 = Date.UTC(2026, 11, 4, 16, 0, 0);
-/** 当地时间，ISO 的写法：2026-12-04T16:00:00 */
-const isoWall = (seconds: number) => new Date(WALL0 + seconds * 1000).toISOString().slice(0, 19);
-/** EXIF 里的写法：2026:12:04 16:00:00 */
-const wallClock = (seconds: number) => isoWall(seconds).replace(/-/g, ':').replace('T', ' ');
-/** 接口里看到的写法：2026-12-04T16:00:00+08:00 */
-const expectedTakenAt = (seconds: number) => `${isoWall(seconds)}+08:00`;
 
 async function putPhoto(
   rel: string,
@@ -83,18 +73,6 @@ function create() {
   });
   indexers.push(indexer);
   return indexer;
-}
-
-/** 等后台队列跑完 */
-async function settled(indexer: Indexer): Promise<Progress> {
-  for (let i = 0; i < 1500; i++) {
-    const progress = indexer.progress();
-    if (progress.done) {
-      return progress;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  throw new Error(`后台队列没有跑完：${JSON.stringify(indexer.progress())}`);
 }
 
 describe('扫描', () => {

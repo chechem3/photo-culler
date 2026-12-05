@@ -2,6 +2,7 @@ import type { AddressInfo } from 'node:net';
 import { serve, type ServerType } from '@hono/node-server';
 import { createApp, defaultStaticDir } from './app';
 import type { Config } from './config';
+import { createIndexer } from './indexer';
 import { namespace } from './storage';
 
 export interface ServerOptions {
@@ -68,10 +69,25 @@ function closeServer(server: ServerType): Promise<void> {
 export async function startServer(options: ServerOptions): Promise<RunningServer> {
   const { config } = options;
   const ns = namespace(config.photoRoot);
-  const app = createApp({ namespace: ns, staticDir: options.staticDir ?? defaultStaticDir() });
+  const indexer = createIndexer({
+    photoRoot: config.photoRoot,
+    excludedDirs: [config.outputDir, config.stateDir],
+    stateDir: config.stateDir,
+    namespace: ns,
+  });
+  const app = createApp({
+    namespace: ns,
+    staticDir: options.staticDir ?? defaultStaticDir(),
+    indexer,
+  });
   const fetchFn: FetchFn = (request) => app.fetch(request);
   const main = await listen(fetchFn, '127.0.0.1', config.port);
   const servers: ServerType[] = [main.server];
+
+  // 先把服务开起来再扫描照片：页面一打开就能用，索引和缩略图在后台补齐
+  void indexer.scan().catch((error: Error) => {
+    console.error(`扫描照片目录出错：${error.message}`);
+  });
 
   return {
     url: `http://127.0.0.1:${main.port}/`,
@@ -81,6 +97,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       for (const server of servers.splice(0)) {
         await closeServer(server);
       }
+      await indexer.close();
     },
   };
 }
