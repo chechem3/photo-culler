@@ -69,4 +69,48 @@ describe('opener', () => {
     });
     await expect(opener.openImage('x')).rejects.toThrow('ENOENT');
   });
+
+  it('Windows 上选文件夹调 PowerShell 的对话框，返回选中的路径', async () => {
+    const calls: string[][] = [];
+    const opener = createOpener({
+      platform: 'win32',
+      pickRun: async (command, args) => {
+        calls.push([command, ...args]);
+        return 'D:\\照片\\2027元旦';
+      },
+    });
+    await expect(opener.pickFolder()).resolves.toBe('D:\\照片\\2027元旦');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]![0]).toBe('powershell.exe');
+    expect(calls[0]!.join(' ')).toContain('FolderBrowserDialog');
+    expect(calls[0]!).toContain('-STA');
+  });
+
+  it('选文件夹的窗口被取消时返回 undefined', async () => {
+    const opener = createOpener({ platform: 'win32', pickRun: async () => '' });
+    await expect(opener.pickFolder()).resolves.toBeUndefined();
+  });
+
+  it('窗口那边出错时把错误抛出来', async () => {
+    const opener = createOpener({
+      platform: 'win32',
+      pickRun: async () => {
+        throw new Error('powershell 坏了');
+      },
+    });
+    await expect(opener.pickFolder()).rejects.toThrow('powershell 坏了');
+  });
+
+  it('不是 Windows 就说做不了，不调任何程序', async () => {
+    const calls: string[][] = [];
+    const opener = createOpener({
+      platform: 'darwin',
+      pickRun: async (command, args) => {
+        calls.push([command, ...args]);
+        return 'x';
+      },
+    });
+    await expect(opener.pickFolder()).rejects.toThrow(/不支持/);
+    expect(calls).toEqual([]);
+  });
 });

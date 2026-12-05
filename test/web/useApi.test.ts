@@ -82,7 +82,13 @@ describe('useApi', () => {
   });
 
   it('把接口返回的数据交出来', async () => {
-    const health: Health = { ok: true, namespace: 'abc', isHost: true, lan: { enabled: false } };
+    const health: Health = {
+      ok: true,
+      namespace: 'abc',
+      isHost: true,
+      lan: { enabled: false },
+      project: null,
+    };
     reply(200, health);
     expect(await useApi().health()).toEqual(health);
   });

@@ -249,6 +249,7 @@ export function createApp(deps: AppDeps): Hono {
       namespace: deps.namespace,
       isHost: deps.isHost(c),
       lan: { enabled: deps.lan.enabled() },
+      project: null, // 工程功能接进来之后，这里回答当前打开的是哪个工程
     }),
   );
 

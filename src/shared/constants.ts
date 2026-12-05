@@ -50,3 +50,13 @@ export const DEFAULT_PORT = 8787;
 /** 照片 id 和名字空间的长度（十六进制位数） */
 export const ID_LENGTH = 16;
 export const NAMESPACE_LENGTH = 12;
+
+/** 工程列表存在状态目录的这个文件里，版本号写进文件 */
+export const PROJECTS_FILE = 'projects.json';
+export const PROJECTS_VERSION = 1;
+
+/** 工程 id 的长度（十六进制位数），和路径无关 */
+export const PROJECT_ID_LENGTH = 12;
+
+/** 筛选结果文件夹名字的固定后缀：`<时间戳> <文件夹名> 筛选结果` */
+export const PROJECT_RESULT_SUFFIX = '筛选结果';

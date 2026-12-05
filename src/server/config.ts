@@ -25,6 +25,10 @@ export interface Config {
   port: number;
   openBrowser: boolean;
   lan: boolean;
+  /** 命令行给了 --root：打开（或新建）这个文件夹的工程 */
+  cliRoot?: string;
+  /** 命令行给了 --out：只对这一次运行生效；随 --root 新建工程时才记进那个工程 */
+  cliOut?: string;
 }
 
 export interface ParsedArgs {
@@ -184,6 +188,8 @@ export async function loadConfig(
     port,
     openBrowser: args.openBrowser ?? true,
     lan: args.lan ?? false,
+    cliRoot: args.root !== undefined ? photoRoot : undefined,
+    cliOut: args.out !== undefined ? outputDir : undefined,
   };
 }
 

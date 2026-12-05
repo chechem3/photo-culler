@@ -73,6 +73,7 @@ const noopOpener = (): Opener => ({
   openImage: async () => undefined,
   reveal: async () => undefined,
   openUrl: async () => undefined,
+  pickFolder: async () => undefined,
 });
 
 const make = () => createApp({ namespace: 'ns123', staticDir: dist, ...emptyDeps() });
@@ -86,6 +87,7 @@ describe('健康检查', () => {
       namespace: 'ns123',
       isHost: true,
       lan: { enabled: false },
+      project: null,
     });
   });
 });
@@ -583,6 +585,7 @@ describe('系统入口和重新扫描（只有电脑能用）', () => {
     openImage: vi.fn<Opener['openImage']>(),
     reveal: vi.fn<Opener['reveal']>(),
     openUrl: vi.fn<Opener['openUrl']>(),
+    pickFolder: vi.fn<Opener['pickFolder']>(),
   };
   const post = (url: string, body?: unknown, headers: Record<string, string> = {}) =>
     sysApp.request(url, {

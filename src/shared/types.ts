@@ -83,6 +83,37 @@ export interface Health {
   namespace: string;
   isHost: boolean;
   lan: { enabled: boolean };
+  /** 当前打开的工程；一个都没打开时是 null */
+  project: { id: string; name: string } | null;
+}
+
+/** 一个工程：一个照片文件夹，加上它的筛选结果放在哪。名字跟着文件夹走，不能单独改。 */
+export interface Project {
+  /** 新建时随机生成，和路径无关 */
+  id: string;
+  name: string;
+  photoRoot: string;
+  outputDir: string;
+  /** 新建的时刻，ISO 8601 */
+  createdAt: string;
+  /** 上次打开（切换到）的时刻，ISO 8601 */
+  lastOpenedAt: string;
+}
+
+/** 列表接口里的一条工程：Project 加上每次读列表时当场算出来的几样 */
+export interface ProjectSummary extends Project {
+  /** 照片文件夹现在找不找得到 */
+  missing: boolean;
+  /** 照片张数；还没有索引时是 null */
+  total: number | null;
+  keep: number;
+  reject: number;
+}
+
+export interface ProjectList {
+  /** 当前打开的工程 id；一个都没打开时是 null */
+  active: string | null;
+  projects: ProjectSummary[];
 }
 
 export type KeepMode = 'copy' | 'move';
@@ -122,4 +153,5 @@ export interface ApplyResult {
 export type ServerEvent =
   | { type: 'marks'; data: { ids: string[] } }
   | { type: 'progress'; data: Progress }
-  | { type: 'lan'; data: { enabled: boolean; online: number } };
+  | { type: 'lan'; data: { enabled: boolean; online: number } }
+  | { type: 'project'; data: { id: string; name: string } };
