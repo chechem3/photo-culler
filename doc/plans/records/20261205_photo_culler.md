@@ -1,7 +1,7 @@
 ---
 title: 出游照片筛选器
 summary: 本地网页应用：电脑上用网格和大图（可缩放到 100%）预览出游照片，键盘标记保留/删除，连续拍摄的相似照片自动归组；家人可用手机通过局域网一起标记并实时同步；结果落成"保留""待删除"文件夹
-status: Draft
+status: Locked
 class: L
 type:
 language: zh
