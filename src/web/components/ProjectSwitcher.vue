@@ -124,7 +124,10 @@ onBeforeUnmount(() => {
             :title="project.photoRoot"
             @click="choose(project)"
           >
-            <span v-if="project.id === list.active" class="dot" aria-hidden="true">●</span>
+            <!-- 每一行都留着 ● 的位置（不是当前工程的空着）：不然名字会被挤进这个窄格子里 -->
+            <span class="dot" aria-hidden="true">
+              {{ project.id === list.active ? '●' : '' }}
+            </span>
             <span class="name">{{ project.name }}</span>
             <span class="stats">{{ statsOf(project) }}</span>
           </button>

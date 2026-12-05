@@ -63,9 +63,11 @@ describe('ProjectSwitcher', () => {
     // 光标放上去能看到文件夹在哪
     expect(rows()[0]!.attributes('title')).toBe('D:\\照片\\辰山植物园');
     expect(rows()[0]!.text()).toContain('624 张 · 保留 12 · 未标记 582');
-    expect(rows()[0]!.find('.dot').exists()).toBe(true);
+    expect(rows()[0]!.find('.dot').text()).toBe('●');
     expect(rows()[1]!.text()).toContain('318 张 · 还没标过');
-    expect(rows()[1]!.find('.dot').exists()).toBe(false);
+    // 不是当前工程的行也留着 ● 的位置（空着），名字才不会被挤进去
+    expect(rows()[1]!.find('.dot').text()).toBe('');
+    expect(rows()[1]!.find('.name').text()).toBe('2027 元旦');
     expect(rows()[2]!.text()).toContain('找不到文件夹：E:\\照片\\国庆');
     expect(rows()[2]!.classes()).toContain('missing');
     // 从没打开过、还没有索引的工程
@@ -76,7 +78,7 @@ describe('ProjectSwitcher', () => {
     wrapper = setup({ list: { active: null, projects: list.projects }, open: true });
     expect(wrapper.find('button.trigger').text()).toContain('工程');
     expect(wrapper.find('[role="dialog"]').exists()).toBe(true);
-    expect(wrapper.findAll('.dot')).toHaveLength(0);
+    expect(wrapper.findAll('.dot').map((dot) => dot.text())).toEqual(['', '', '', '']);
   });
 
   it('点另一行：发出切换；点当前这一行不切换', async () => {
