@@ -182,7 +182,12 @@ let pinchStart:
   | undefined;
 /** 单指按下的位置和时刻：用来判断最后是不是一次横向一划 */
 let swipeStart: { x: number; y: number; time: number } | undefined;
-let moved = false;
+
+/** 一划至少要划多远（像素）；划得快（不到这么久）或者划得远（超过舞台的一半宽）都算 */
+const SWIPE_MIN_DISTANCE = 50;
+const SWIPE_FAST_MS = 700;
+/** 捏合之后停在这个倍数以内，看上去就是没放大：直接当作回到适应窗口 */
+const FIT_SNAP_BELOW = 1.05;
 
 function local(event: { clientX: number; clientY: number }): { x: number; y: number } {
   const rect = stage.value?.getBoundingClientRect();
@@ -209,7 +214,6 @@ function pointerDown(event: PointerEvent): void {
   pointers.set(event.pointerId, local(event));
   if (pointers.size === 1) {
     swipeStart = { ...local(event), time: Date.now() };
-    moved = false;
     pinchStart = undefined;
   } else if (pointers.size === 2) {
     pinchStart = {
@@ -231,11 +235,10 @@ function pointerMove(event: PointerEvent): void {
   pointers.set(event.pointerId, point);
   if (pointers.size === 1 && swipeStart) {
     if (view.zoom > 1) {
-      // 放大之后单指拖动是平移
+      // 放大之后单指拖动是平移；没放大时手指划过去不动图，等抬起时再判断是不是一划
       panBy(point.x - previous.x, point.y - previous.y);
       clamp(fit.value, viewport.value);
     }
-    moved ||= Math.hypot(point.x - swipeStart.x, point.y - swipeStart.y) > 8;
   } else if (pointers.size === 2 && pinchStart) {
     // 双指捏合：两指之间距离变了多少，倍数就变多少；中点挪动时图片跟着挪
     const start = pinchStart;
@@ -251,20 +254,40 @@ function pointerMove(event: PointerEvent): void {
 
 function pointerUp(event: PointerEvent): void {
   pointers.delete(event.pointerId);
-  if (pointers.size === 0) {
-    // 没放大的时候，横向一划是翻图
-    if (swipeStart && view.zoom === 1 && !moved) {
-      const point = local(event);
-      const dx = point.x - swipeStart.x;
-      const dy = point.y - swipeStart.y;
-      const quick = Date.now() - swipeStart.time < 600;
-      if (quick && Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) {
-        go(props.index + (dx < 0 ? 1 : -1));
-      }
-    }
-    pinchStart = undefined;
-    swipeStart = undefined;
+  const start = swipeStart;
+  const wasPinching = pinchStart !== undefined;
+  pinchStart = undefined;
+  swipeStart = undefined;
+  // 捏合之后差不多回到适应窗口的，就当作回到了：不然图片看着没放大，单指一划却是平移
+  if (wasPinching && view.zoom < FIT_SNAP_BELOW) {
+    reset();
   }
+  if (pointers.size > 0) {
+    // 双指抬起了一根：剩下那根从它现在的位置重新开始算
+    const [rest] = pointers.values();
+    swipeStart = { ...rest, time: Date.now() };
+    return;
+  }
+  // 没放大的时候，横向一划是翻图（手机上的手势）
+  if (!start || !props.mobile || view.zoom !== 1) {
+    return;
+  }
+  const point = local(event);
+  const dx = point.x - start.x;
+  const dy = point.y - start.y;
+  const ms = Date.now() - start.time;
+  const width = stage.value?.clientWidth ?? 0;
+  const sideways = Math.abs(dx) > SWIPE_MIN_DISTANCE && Math.abs(dx) > Math.abs(dy) * 1.2;
+  if (sideways && (ms < SWIPE_FAST_MS || Math.abs(dx) > width / 2)) {
+    go(props.index + (dx < 0 ? 1 : -1));
+  }
+}
+
+/** 系统打断了这次手势（比如长按弹出了菜单）：什么都不算 */
+function pointerCancel(event: PointerEvent): void {
+  pointers.delete(event.pointerId);
+  pinchStart = undefined;
+  swipeStart = undefined;
 }
 
 function wheel(event: WheelEvent): void {
@@ -503,7 +526,7 @@ watch(
       @pointerdown="pointerDown"
       @pointermove="pointerMove"
       @pointerup="pointerUp"
-      @pointercancel="pointerUp"
+      @pointercancel="pointerCancel"
       @wheel.prevent="wheel"
       @dblclick="doubleClick"
     >

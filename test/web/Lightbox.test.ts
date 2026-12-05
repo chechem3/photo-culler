@@ -225,6 +225,98 @@ describe('Lightbox：手机手势', () => {
     expect(translate()).toBe('-120px, -40px');
   });
 
+  // 真机上手指一划，中间会一路产生移动事件。早先的写法是"挪过就不算一划"，测试里按下直接抬起才碰巧通过
+  it('手指真的划过去（中间一路有移动事件）也是翻图', async () => {
+    setup({ mobile: true });
+    const stage = element('.stage');
+    await stage.trigger('pointerdown', { pointerId: 1, clientX: 500, clientY: 300 });
+    for (const x of [470, 440, 410, 380, 350, 320]) {
+      await stage.trigger('pointermove', { pointerId: 1, clientX: x, clientY: 306 });
+    }
+    await stage.trigger('pointerup', { pointerId: 1, clientX: 300, clientY: 308 });
+    expect(wrapper!.emitted('navigate')).toEqual([[2]]);
+  });
+
+  it('电脑上用鼠标拖动不翻图', async () => {
+    setup();
+    const stage = element('.stage');
+    await stage.trigger('pointerdown', { pointerId: 1, clientX: 500, clientY: 300 });
+    await stage.trigger('pointermove', { pointerId: 1, clientX: 400, clientY: 300 });
+    await stage.trigger('pointerup', { pointerId: 1, clientX: 300, clientY: 300 });
+    expect(wrapper!.emitted('navigate')).toBeUndefined();
+  });
+
+  it('以竖向为主的一划不翻图', async () => {
+    setup({ mobile: true });
+    const stage = element('.stage');
+    await stage.trigger('pointerdown', { pointerId: 1, clientX: 400, clientY: 200 });
+    await stage.trigger('pointermove', { pointerId: 1, clientX: 340, clientY: 330 });
+    await stage.trigger('pointerup', { pointerId: 1, clientX: 330, clientY: 330 });
+    expect(wrapper!.emitted('navigate')).toBeUndefined();
+  });
+
+  it('按住停了很久才挪一小段的不算；停了很久但挪得够远也算', async () => {
+    vi.useFakeTimers();
+    try {
+      setup({ mobile: true });
+      const stage = element('.stage');
+      Object.defineProperty(stage.element, 'clientWidth', { value: 600, configurable: true });
+      const start = Date.now();
+      await stage.trigger('pointerdown', { pointerId: 1, clientX: 500, clientY: 300 });
+      vi.setSystemTime(start + 2000);
+      await stage.trigger('pointerup', { pointerId: 1, clientX: 430, clientY: 300 });
+      expect(wrapper!.emitted('navigate')).toBeUndefined();
+
+      await stage.trigger('pointerdown', { pointerId: 1, clientX: 500, clientY: 300 });
+      vi.setSystemTime(start + 5000);
+      await stage.trigger('pointerup', { pointerId: 1, clientX: 120, clientY: 300 });
+      expect(wrapper!.emitted('navigate')).toEqual([[2]]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('系统打断了手势（比如长按弹出了菜单）：这次不算一划', async () => {
+    setup({ mobile: true });
+    const stage = element('.stage');
+    await stage.trigger('pointerdown', { pointerId: 1, clientX: 500, clientY: 300 });
+    await stage.trigger('pointermove', { pointerId: 1, clientX: 400, clientY: 300 });
+    await stage.trigger('pointercancel', { pointerId: 1, clientX: 300, clientY: 300 });
+    expect(wrapper!.emitted('navigate')).toBeUndefined();
+  });
+
+  it('捏合之后差不多回到适应窗口的，就当作回到了：这时单指一划又是翻图', async () => {
+    setup({ mobile: true });
+    await key('+');
+    const stage = element('.stage');
+    await stage.trigger('pointerdown', { pointerId: 1, clientX: 400, clientY: 300 });
+    await stage.trigger('pointerdown', { pointerId: 2, clientX: 500, clientY: 300 });
+    // 两指并拢：1.5 倍捏到 1.02 倍
+    await stage.trigger('pointermove', { pointerId: 1, clientX: 400, clientY: 300 });
+    await stage.trigger('pointermove', { pointerId: 2, clientX: 468, clientY: 300 });
+    expect(scale()).toBeCloseTo(1.02, 5);
+    await stage.trigger('pointerup', { pointerId: 1, clientX: 400, clientY: 300 });
+    await stage.trigger('pointerup', { pointerId: 2, clientX: 468, clientY: 300 });
+    expect(scale()).toBe(1);
+
+    await stage.trigger('pointerdown', { pointerId: 3, clientX: 500, clientY: 300 });
+    await stage.trigger('pointermove', { pointerId: 3, clientX: 400, clientY: 300 });
+    await stage.trigger('pointerup', { pointerId: 3, clientX: 380, clientY: 300 });
+    expect(wrapper!.emitted('navigate')).toEqual([[2]]);
+  });
+
+  it('捏合之后还明显放大着的，抬起手指不会自己缩回去', async () => {
+    setup({ mobile: true });
+    await key('+');
+    const stage = element('.stage');
+    await stage.trigger('pointerdown', { pointerId: 1, clientX: 400, clientY: 300 });
+    await stage.trigger('pointerdown', { pointerId: 2, clientX: 500, clientY: 300 });
+    await stage.trigger('pointermove', { pointerId: 2, clientX: 520, clientY: 300 });
+    await stage.trigger('pointerup', { pointerId: 1, clientX: 400, clientY: 300 });
+    await stage.trigger('pointerup', { pointerId: 2, clientX: 520, clientY: 300 });
+    expect(scale()).toBeCloseTo(1.8, 5);
+  });
+
   it('双指捏合：两指间的距离变成几倍，图片就放大几倍', async () => {
     setup({ mobile: true });
     const stage = element('.stage');
