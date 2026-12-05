@@ -315,7 +315,7 @@ describe('startServer', () => {
       running.push(server);
       const res = await fetch(server.url);
       expect(res.status).toBe(200);
-      expect(await res.text()).toContain('出游照片筛选器');
+      expect(await res.text()).toContain('<title>照片筛选器</title>');
     } finally {
       process.chdir(before);
     }

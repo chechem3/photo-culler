@@ -463,7 +463,7 @@ onBeforeUnmount(() => {
 
     <template v-else>
       <header v-if="!mobile" class="topbar">
-        <h1>出游照片筛选器</h1>
+        <h1>照片筛选器</h1>
         <nav class="seg" aria-label="只看哪种照片">
           <label v-for="option in FILTERS" :key="option.value">
             <input v-model="prefs.filter" type="radio" name="filter" :value="option.value" />
@@ -521,7 +521,7 @@ onBeforeUnmount(() => {
 
       <header v-else class="topbar phone">
         <div class="row">
-          <h1>出游照片筛选器</h1>
+          <h1>照片筛选器</h1>
           <button type="button" class="btn" :aria-expanded="menuOpen" @click="menuOpen = !menuOpen">
             {{ menuOpen ? '收起' : '菜单' }}
           </button>

@@ -42,7 +42,7 @@ watch(pin, (value) => {
 <template>
   <main class="pin-gate">
     <form class="card" @submit.prevent="submit">
-      <h1>出游照片筛选器</h1>
+      <h1>照片筛选器</h1>
       <p>在电脑上点「家人一起筛」，把上面显示的 6 位口令输进来。</p>
       <input
         v-model="pin"

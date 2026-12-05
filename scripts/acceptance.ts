@@ -866,7 +866,10 @@ async function main(): Promise<void> {
       });
       must(!!url, `30 秒内没有给出地址。输出：${out.trim()} ${err.trim()}`);
       const page = await fetch(url!);
-      must(page.status === 200 && (await page.text()).includes('出游照片筛选器'), '页面打不开');
+      must(
+        page.status === 200 && (await page.text()).includes('<title>照片筛选器</title>'),
+        '页面打不开',
+      );
       const health = await fetch(`${url!}api/health`);
       must(health.ok && ((await health.json()) as { ok: boolean }).ok, '健康检查不正常');
       must((await fetch(`${url!}api/photos`)).ok, '照片接口不正常');

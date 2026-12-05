@@ -247,7 +247,8 @@ const filter = (value: string) => radio('filter', value).setValue(true);
 describe('App 启动', () => {
   it('电脑上打开：加载照片、会话、分组和标记，显示计数，连上推送', async () => {
     const page = await setup();
-    expect(page.text()).toContain('出游照片筛选器');
+    expect(page.findAll('h1').map((heading) => heading.text())).toEqual(['照片筛选器']);
+    expect(page.text()).not.toContain('出游');
     expect(page.text()).toContain('保留 0 · 删除 0 · 未标记 12');
     expect(page.findAll('.session-title')).toHaveLength(2);
     // 12 张里有两个组（2 张、3 张）合成封面，所以是 9 个格子
@@ -497,6 +498,7 @@ describe('App 电脑和手机', () => {
     server.isHost = false;
     const page = await setup();
     expect(page.find('header.phone').exists()).toBe(true);
+    expect(page.findAll('h1').map((heading) => heading.text())).toEqual(['照片筛选器']);
     expect(page.find('.tiles').attributes('style')).toContain('repeat(3, 1fr)');
     expect(page.find('input[name="filter"]').exists()).toBe(false);
     expect(page.findAll('select')).toHaveLength(2);

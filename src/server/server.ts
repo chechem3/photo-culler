@@ -37,7 +37,7 @@ type FetchFn = (
 function describeListenError(error: NodeJS.ErrnoException, hostname: string, port: number): Error {
   if (error.code === 'EADDRINUSE') {
     return new Error(
-      `端口 ${port} 已被占用。可能有另一个出游照片筛选器在运行，或者换一个端口：--port ${port + 1}`,
+      `端口 ${port} 已被占用。可能有另一个照片筛选器在运行，或者换一个端口：--port ${port + 1}`,
       { cause: error },
     );
   }

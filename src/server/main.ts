@@ -39,7 +39,7 @@ async function main(argv: string[]): Promise<void> {
 
   await ensureBuilt(path.join(baseDir, 'dist'));
   const running = await startServer({ config });
-  console.log(`出游照片筛选器已启动：${running.url}`);
+  console.log(`照片筛选器已启动：${running.url}`);
   // 用 --lan 启动时，把手机的进入方式和口令也打出来
   const lan = running.lan();
   if (lan.enabled) {
