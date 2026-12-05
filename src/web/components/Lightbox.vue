@@ -271,12 +271,17 @@ function wheel(event: WheelEvent): void {
   zoomBy(Math.exp(-event.deltaY * WHEEL_SENSITIVITY), local(event));
 }
 
-/** 双击（双击屏幕）在适应窗口和放大之间切换 */
+/**
+ * 双击：电脑上在"适应窗口"和 100% 之间切换，鼠标指着的那一点不动；
+ * 手机上 100% 太大（一屏只看得下原图的一角），切到一个放大的档位，再双击回去。
+ */
 function doubleClick(event: MouseEvent): void {
   if (view.zoom > 1) {
     reset();
-  } else {
+  } else if (props.mobile) {
     zoomTo(Math.min(2.5, maxZoom.value), local(event), maxZoom.value);
+  } else {
+    zoomTo(fullZoom.value, local(event), maxZoom.value);
   }
 }
 
@@ -476,6 +481,13 @@ watch(
     <header v-if="photo" class="info">
       <div class="line">
         <strong>{{ photo.name }}</strong>
+        <span
+          v-if="entry"
+          class="badge"
+          :class="entry.mark"
+          :aria-label="entry.mark === 'keep' ? '已标保留' : '已标删除'"
+          >{{ entry.mark === 'keep' ? '✓' : '✗' }}</span
+        >
         <span>{{ formatTime(photo.takenAt) }}</span>
         <span v-if="exifText">{{ exifText }}</span>
         <span>{{ formatBytes(photo.size) }}</span>
@@ -632,6 +644,24 @@ watch(
 .info .note {
   margin-top: 2px;
   color: var(--muted);
+}
+
+/* 当前这张的标记角标，和网格里的一样 */
+.info .badge {
+  display: inline-grid;
+  place-items: center;
+  align-self: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--keep);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.info .badge.reject {
+  background: var(--reject);
 }
 
 .stage {

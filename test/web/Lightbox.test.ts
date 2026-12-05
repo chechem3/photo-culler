@@ -108,12 +108,20 @@ describe('Lightbox：显示', () => {
     expect(element('.hi').exists()).toBe(false);
   });
 
-  it('这张是谁标的、什么时候标的，能看到', () => {
+  it('这张是谁标的、什么时候标的，能看到；标了什么在文件名旁边有角标', () => {
     const marks: Marks = {
       id2: { mark: 'keep', by: '爸爸的手机', at: '2026-12-05T02:00:00.000Z' },
     };
     setup({ marks });
     expect(element('.note').text()).toContain('爸爸的手机 标为保留');
+    expect(element('.info .badge').text()).toBe('✓');
+    expect(element('.info .badge').classes()).toContain('keep');
+  });
+
+  it('没标记的照片没有角标，也没有说明', () => {
+    setup();
+    expect(element('.info .badge').exists()).toBe(false);
+    expect(element('.note').exists()).toBe(false);
   });
 });
 
@@ -156,8 +164,19 @@ describe('Lightbox：缩放和加载哪一级图', () => {
     expect(calls.some((call) => call.includes('/img/original/'))).toBe(false);
   });
 
-  it('双击在适应窗口和放大之间切换', async () => {
+  it('电脑上双击直接到 100%，再双击回到适应窗口', async () => {
     setup();
+    await element('.stage').trigger('dblclick', { clientX: 600, clientY: 400 });
+    expect(scale()).toBeCloseTo(6240 / 1024, 5);
+    expect(element('.hi').attributes('src')).toBe(originalUrl(photos[1]!));
+    // 鼠标指着的那一点不动
+    expect(translate()).not.toBe('0px, 0px');
+    await element('.stage').trigger('dblclick');
+    expect(scale()).toBe(1);
+  });
+
+  it('手机上双击是切到一个放大的档位', async () => {
+    setup({ mobile: true });
     await element('.stage').trigger('dblclick');
     expect(scale()).toBe(2.5);
     await element('.stage').trigger('dblclick');
