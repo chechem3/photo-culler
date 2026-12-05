@@ -1,0 +1,7 @@
+dist
+node_modules
+.photo-culler
+原始照片
+筛选结果
+doc
+package-lock.json

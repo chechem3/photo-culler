@@ -1,0 +1,6 @@
+{
+  "photoRoot": "原始照片",
+  "outputDir": "筛选结果",
+  "stateDir": ".photo-culler",
+  "port": 8787
+}

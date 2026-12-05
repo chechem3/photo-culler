@@ -1,0 +1,21 @@
+:root {
+  color-scheme: dark;
+  --bg: #141414;
+  --fg: #e8e8e8;
+  --muted: #9a9a9a;
+  --accent: #4a90e2;
+  --keep: #3fb950;
+  --reject: #f85149;
+  font-family: system-ui, 'Segoe UI', 'Microsoft YaHei', 'PingFang SC', sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+}

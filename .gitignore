@@ -1,0 +1,13 @@
+# 照片、工具产物、依赖都不入库
+原始照片/
+筛选结果/
+.photo-culler/
+dist/
+node_modules/
+
+# 日志与编辑器
+*.log
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
