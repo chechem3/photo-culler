@@ -98,6 +98,8 @@ export interface ApplyItem {
   action: KeepMode;
   from: string;
   to: string;
+  /** 目标位置已经有一样的文件，这次不用再做 */
+  skipped: boolean;
 }
 
 export interface ApplyError {

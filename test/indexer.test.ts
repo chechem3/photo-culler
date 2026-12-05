@@ -310,6 +310,43 @@ describe('增量', () => {
   });
 });
 
+describe('暂停', () => {
+  it('pause 之后不再开始新任务，在手上的做完就停下；resume 接着做', async () => {
+    for (let i = 0; i < 16; i++) {
+      await putPhoto(`p${String(i).padStart(2, '0')}.jpg`, i * 5, { width: 1600, height: 1067 });
+    }
+    const indexer = create();
+    await indexer.scan();
+    await indexer.pause();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const stopped = indexer.progress();
+    expect(stopped.done).toBe(false);
+    expect(stopped.indexed).toBeGreaterThan(0);
+
+    // 之后再等也不会有进展
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(indexer.progress()).toEqual(stopped);
+
+    indexer.resume();
+    expect(await settled(indexer)).toMatchObject({
+      indexed: 16,
+      thumbs: 16,
+      previews: 16,
+      done: true,
+    });
+  });
+
+  it('队列本来就是空的时候，pause 立刻返回', async () => {
+    await putPhoto('a.jpg', 0);
+    const indexer = create();
+    await indexer.scan();
+    await settled(indexer);
+    await indexer.pause();
+    await indexer.resume();
+    expect(indexer.progress().done).toBe(true);
+  });
+});
+
 describe('关闭', () => {
   it('close 之后后台任务停住，等着的请求有结果，索引已保存', async () => {
     for (let i = 0; i < 12; i++) {

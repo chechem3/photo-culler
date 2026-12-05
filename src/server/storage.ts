@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { ID_LENGTH, NAMESPACE_LENGTH } from '../shared/constants';
 
@@ -82,6 +82,30 @@ export function readJsonStrict(file: string): unknown {
   }
 }
 
+/** 改名顶替失败时，每次等多久再试（毫秒）。加起来大约 1.3 秒。 */
+const RENAME_RETRY_DELAYS = [20, 40, 80, 160, 320, 640];
+
+/**
+ * 改名顶替。Windows 上刚写出的文件常被杀毒软件、搜索索引短暂打开，这时顶替会报
+ * EPERM 或 EBUSY，等一下再试就好了。目标位置是个文件夹时也是 EPERM，那种等再久也没用。
+ */
+async function replaceByRename(tmp: string, file: string): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(tmp, file);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      const blocked = (await stat(file).catch(() => undefined))?.isDirectory() === true;
+      const transient = (code === 'EPERM' || code === 'EBUSY') && !blocked;
+      if (!transient || attempt >= RENAME_RETRY_DELAYS.length) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, RENAME_RETRY_DELAYS[attempt]));
+    }
+  }
+}
+
 /**
  * 原子写：先写到同目录的临时文件，再改名顶替。中途断电只会留下一个临时文件，
  * 原文件不受影响。
@@ -91,7 +115,7 @@ export async function writeFileAtomic(file: string, data: Uint8Array): Promise<v
   const tmp = `${file}.${process.pid}.${Date.now().toString(36)}.tmp`;
   await writeFile(tmp, data);
   try {
-    await rename(tmp, file);
+    await replaceByRename(tmp, file);
   } catch (error) {
     await rm(tmp, { force: true });
     throw error;

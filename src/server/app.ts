@@ -9,6 +9,7 @@ import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
 import { DEFAULT_THRESHOLD_NAME, GROUP_THRESHOLDS, type PreviewSize } from '../shared/constants';
 import type { Health, PhotoDto } from '../shared/types';
+import type { Apply } from './apply';
 import { groups, similar, splitSessions, type GroupPhoto } from './grouping';
 import type { IndexedPhoto, Indexer } from './indexer';
 import type { MarkStore } from './marks';
@@ -19,6 +20,7 @@ export interface AppDeps {
   staticDir: string;
   indexer: Indexer;
   marks: MarkStore;
+  apply: Apply;
   /** 只给测试用：加一个必然出错的接口，验证出错时的返回 */
   debugError?: boolean;
 }
@@ -132,6 +134,13 @@ const marksBody = z.object({
     .max(MAX_DEVICE_NAME, { error: `by（设备名）最多 ${MAX_DEVICE_NAME} 个字` }),
 });
 
+const applyBody = z.object({
+  keepMode: z.enum(['copy', 'move'], { error: 'keepMode 只能是 copy 或 move' }).default('copy'),
+  moveRejects: z.boolean({ error: 'moveRejects 要是 true 或 false' }).default(true),
+  // 不传就只是预览。要真的写盘，必须明确写 dryRun: false
+  dryRun: z.boolean({ error: 'dryRun 要是 true 或 false' }).default(true),
+});
+
 /** 参数校验没通过：400，并说明是哪个参数 */
 function badRequest(c: Context, error: { issues: { message: string }[] }): Response {
   return c.json({ error: '参数不合法', issues: error.issues.map((issue) => issue.message) }, 400);
@@ -243,6 +252,25 @@ export function createApp(deps: AppDeps): Hono {
       }
       await deps.marks.set(ids, mark, by);
       return c.json({ marks: deps.marks.all() });
+    },
+  );
+
+  app.post(
+    '/api/apply',
+    zValidator('json', applyBody, (result, c) => {
+      if (!result.success) {
+        return badRequest(c, result.error);
+      }
+    }),
+    async (c) => {
+      const result = await deps.apply.run(c.req.valid('json'));
+      if (!result.dryRun && result.moved > 0) {
+        // 有照片挪走了，索引要跟上，页面上才不会继续显示它们
+        await deps.indexer.rescan().catch((error: Error) => {
+          console.error(`整理照片之后重新扫描出错：${error.message}`);
+        });
+      }
+      return c.json(result);
     },
   );
 

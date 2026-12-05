@@ -154,6 +154,33 @@ describe('startServer', () => {
     expect(readFileSync(file, 'utf8')).toBe('{"version": 1, "marks": {');
   });
 
+  it('标记存盘之后，重启服务还在', async () => {
+    writeFileSync(
+      path.join(tmp, 'photos', 'a.jpg'),
+      await makeJpeg({ width: 320, height: 200, takenAt: wallClock(0), offset: '+08:00' }),
+    );
+    const first = await start();
+    let list: { id: string }[] = [];
+    for (let i = 0; i < 200 && list.length === 0; i++) {
+      list = (await (await fetch(`${first.url}api/photos`)).json()) as typeof list;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const posted = await fetch(`${first.url}api/marks`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ids: [list[0]!.id], mark: 'keep', by: '我的电脑' }),
+    });
+    expect(posted.status).toBe(200);
+    await first.close();
+    running.pop();
+
+    const second = await start();
+    const { marks } = (await (await fetch(`${second.url}api/marks`)).json()) as {
+      marks: Record<string, unknown>;
+    };
+    expect(marks[list[0]!.id]).toEqual({ mark: 'keep', by: '我的电脑', at: expect.any(String) });
+  });
+
   it('不依赖当前工作目录', async () => {
     const before = process.cwd();
     process.chdir(tmp);

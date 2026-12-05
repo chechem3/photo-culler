@@ -1,5 +1,6 @@
 import type { AddressInfo } from 'node:net';
 import { serve, type ServerType } from '@hono/node-server';
+import { createApply } from './apply';
 import { createApp, defaultStaticDir } from './app';
 import type { Config } from './config';
 import { createIndexer } from './indexer';
@@ -76,11 +77,18 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     stateDir: config.stateDir,
     namespace: ns,
   });
+  const marks = createMarks({ stateDir: config.stateDir, namespace: ns });
   const app = createApp({
     namespace: ns,
     staticDir: options.staticDir ?? defaultStaticDir(),
     indexer,
-    marks: createMarks({ stateDir: config.stateDir, namespace: ns }),
+    marks,
+    apply: createApply({
+      indexer,
+      marks,
+      photoRoot: config.photoRoot,
+      outputDir: config.outputDir,
+    }),
   });
   const fetchFn: FetchFn = (request) => app.fetch(request);
   const main = await listen(fetchFn, '127.0.0.1', config.port);

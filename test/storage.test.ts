@@ -2,7 +2,8 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { rename } from 'node:fs/promises';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   isInside,
   namespace,
@@ -15,10 +16,17 @@ import {
   writeFileAtomic,
 } from '../src/server/storage';
 
+// 把 rename 换成可以人为弄坏的版本，默认行为不变
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...actual, rename: vi.fn(actual.rename) };
+});
+
 let dir: string;
 
 beforeEach(() => {
   dir = mkdtempSync(path.join(tmpdir(), 'pc-storage-'));
+  vi.mocked(rename).mockReset();
 });
 
 afterEach(() => {
@@ -118,6 +126,42 @@ describe('原子写', () => {
     writeFileSync(file, '{ 不是 json');
     expect(readJson(file)).toBeUndefined();
     expect(() => readJsonStrict(file)).toThrow(/不是合法的 JSON/);
+  });
+});
+
+describe('改名顶替被占用时', () => {
+  const busy = (code: string) =>
+    Object.assign(new Error(`${code}: operation not permitted, rename`), { code });
+  const data = () => new TextEncoder().encode('{"a":1}');
+
+  it('文件被别的程序短暂占着（Windows 上杀毒软件常这样）就稍等再试', async () => {
+    vi.mocked(rename).mockRejectedValueOnce(busy('EPERM')).mockRejectedValueOnce(busy('EBUSY'));
+    const file = path.join(dir, 'a.json');
+    await writeFileAtomic(file, data());
+    expect(vi.mocked(rename)).toHaveBeenCalledTimes(3);
+    expect(readFileSync(file, 'utf8')).toBe('{"a":1}');
+    expect(readdirSync(dir)).toEqual(['a.json']);
+  });
+
+  it('一直被占着才放弃：报错，不留临时文件', async () => {
+    vi.mocked(rename).mockRejectedValue(busy('EPERM'));
+    await expect(writeFileAtomic(path.join(dir, 'a.json'), data())).rejects.toThrow(/EPERM/);
+    // 1 次加上 6 次重试
+    expect(vi.mocked(rename)).toHaveBeenCalledTimes(7);
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
+  it('别的错误不重试，直接报出来', async () => {
+    vi.mocked(rename).mockRejectedValueOnce(busy('ENOENT'));
+    await expect(writeFileAtomic(path.join(dir, 'a.json'), data())).rejects.toThrow(/ENOENT/);
+    expect(vi.mocked(rename)).toHaveBeenCalledTimes(1);
+  });
+
+  it('目标位置是个文件夹时不重试', async () => {
+    mkdirSync(path.join(dir, 'a.json'));
+    await expect(writeFileAtomic(path.join(dir, 'a.json'), data())).rejects.toThrow();
+    expect(vi.mocked(rename)).toHaveBeenCalledTimes(1);
+    expect(readdirSync(dir)).toEqual(['a.json']);
   });
 });
 

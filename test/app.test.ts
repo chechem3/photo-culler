@@ -2,6 +2,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -12,6 +13,7 @@ import path from 'node:path';
 import sharp from 'sharp';
 import type { Hono } from 'hono';
 import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { createApply } from '../src/server/apply';
 import { createApp, defaultStaticDir } from '../src/server/app';
 import { createIndexer, type Indexer } from '../src/server/indexer';
 import { createMarks, type MarkStore } from '../src/server/marks';
@@ -33,20 +35,20 @@ afterEach(() => {
   rmSync(dist, { recursive: true, force: true });
 });
 
-/** 一个没扫描过任何照片的索引器：给只关心页面托管的用例用 */
-const emptyIndexer = () =>
-  createIndexer({
-    photoRoot: path.join(dist, 'no-photos'),
-    excludedDirs: [],
-    stateDir: path.join(dist, 'no-state'),
-    namespace: 'ns123',
-  });
+/** 一套什么都没有的依赖（没有照片、没有标记）：给只关心页面托管的用例用 */
+const emptyDeps = () => {
+  const stateDir = path.join(dist, 'no-state');
+  const photoRoot = path.join(dist, 'no-photos');
+  const indexer = createIndexer({ photoRoot, excludedDirs: [], stateDir, namespace: 'ns123' });
+  const marks = createMarks({ stateDir, namespace: 'ns123' });
+  return {
+    indexer,
+    marks,
+    apply: createApply({ indexer, marks, photoRoot, outputDir: path.join(dist, 'no-out') }),
+  };
+};
 
-/** 同上，一个空的标记存储 */
-const emptyMarks = () => createMarks({ stateDir: path.join(dist, 'no-state'), namespace: 'ns123' });
-
-const make = () =>
-  createApp({ namespace: 'ns123', staticDir: dist, indexer: emptyIndexer(), marks: emptyMarks() });
+const make = () => createApp({ namespace: 'ns123', staticDir: dist, ...emptyDeps() });
 
 describe('健康检查', () => {
   it('返回名字空间、是否电脑端、局域网是否开启', async () => {
@@ -104,8 +106,7 @@ describe('托管打包后的页面', () => {
     const res = await createApp({
       namespace: 'ns123',
       staticDir: path.join(dist, 'missing'),
-      indexer: emptyIndexer(),
-      marks: emptyMarks(),
+      ...emptyDeps(),
     }).request('/');
     expect(res.status).toBe(503);
     expect(await res.text()).toMatch(/npm run build/);
@@ -129,8 +130,7 @@ describe('接口的兜底', () => {
     const app = createApp({
       namespace: 'ns123',
       staticDir: dist,
-      indexer: emptyIndexer(),
-      marks: emptyMarks(),
+      ...emptyDeps(),
       debugError: true,
     });
     const res = await app.request('/api/__boom');
@@ -146,6 +146,7 @@ let state: string;
 let cache: string;
 let indexer: Indexer;
 let marks: MarkStore;
+let out: string;
 let photoApp: Hono;
 let marksFile: string;
 
@@ -202,11 +203,13 @@ beforeAll(async () => {
   });
   marks = createMarks({ stateDir: state, namespace: 'ns123' });
   marksFile = pathsFor(state, 'ns123').marksFile;
+  out = path.join(state, '..', `${path.basename(state)}-out`);
   photoApp = createApp({
     namespace: 'ns123',
     staticDir: path.join(photos, '..', 'no-dist'),
     indexer,
     marks,
+    apply: createApply({ indexer, marks, photoRoot: photos, outputDir: out }),
   });
   await indexer.scan();
   await settled(indexer);
@@ -216,9 +219,16 @@ afterAll(async () => {
   await indexer?.close();
   rmSync(photos, { recursive: true, force: true });
   rmSync(state, { recursive: true, force: true });
+  rmSync(out, { recursive: true, force: true });
 });
 
 const getJson = async (url: string) => (await photoApp.request(url)).json();
+const postJson = (url: string, body: unknown) =>
+  photoApp.request(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
 
 describe('GET /api/progress', () => {
   it('报告每一步的数量，后台做完后 done 为 true', async () => {
@@ -398,12 +408,7 @@ describe('标记接口', () => {
   /** 标记文件此刻的内容；还没有这个文件就是 undefined */
   const saved = () => (existsSync(marksFile) ? readFileSync(marksFile, 'utf8') : undefined);
 
-  const post = (body: unknown) =>
-    photoApp.request('/api/marks', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    });
+  const post = (body: unknown) => postJson('/api/marks', body);
 
   beforeEach(async () => {
     // 几条用例共用一个标记存储，每条开始前先清空
@@ -484,5 +489,57 @@ describe('标记接口', () => {
     expect(res.status).toBe(404);
     expect(await res.json()).toEqual({ error: '没有这张照片' });
     expect(saved()).toBe(before);
+  });
+});
+
+describe('应用筛选接口', () => {
+  beforeEach(async () => {
+    await postJson('/api/marks', { ids: Object.values(ID), mark: null, by: '测试' });
+  });
+
+  it('不传参数只是预览，什么都不写', async () => {
+    await postJson('/api/marks', { ids: [ID.a], mark: 'keep', by: '电脑' });
+    await postJson('/api/marks', { ids: [ID.c], mark: 'reject', by: '电脑' });
+    const res = await postJson('/api/apply', {});
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      dryRun: true,
+      copied: 0,
+      moved: 0,
+      skipped: 0,
+      errors: [],
+    });
+    expect(existsSync(out)).toBe(false);
+  });
+
+  it('参数不合法时返回 400', async () => {
+    for (const body of [
+      { keepMode: 'delete' },
+      { dryRun: 'false' },
+      { dryRun: 0 },
+      { moveRejects: 'no' },
+    ]) {
+      const res = await postJson('/api/apply', body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+    }
+    expect(existsSync(out)).toBe(false);
+  });
+
+  it('明确写 dryRun: false 才真的整理照片', async () => {
+    await postJson('/api/marks', { ids: [ID.a, ID.e], mark: 'keep', by: '电脑' });
+    const res = await postJson('/api/apply', { dryRun: false, moveRejects: false });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      dryRun: false,
+      copied: 2,
+      moved: 0,
+      skipped: 0,
+      errors: [],
+    });
+    expect(readdirSync(path.join(out, '保留')).sort()).toEqual(['a.jpg', 'e.jpg']);
+    expect(existsSync(path.join(out, '筛选清单.csv'))).toBe(true);
+    // 是复制：原位置的照片都还在
+    expect(existsSync(path.join(photos, 'a.jpg'))).toBe(true);
+    expect(existsSync(path.join(photos, 'nested', 'e.jpg'))).toBe(true);
   });
 });

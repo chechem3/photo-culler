@@ -101,6 +101,10 @@ export function createIndexer(options: IndexerOptions): Indexer {
   let sortedCache: Entry[] | undefined;
   let scanned = false;
   let closing = false;
+  // 暂停时不开新任务：整理照片要移动文件，文件被读着的时候 Windows 不让改名。
+  // 可以嵌套：暂停几次就要恢复几次
+  let pauseDepth = 0;
+  const drainWaiters: (() => void)[] = [];
   let ignored = 0;
   let seq = 0;
   let scanChain: Promise<unknown> = Promise.resolve();
@@ -266,7 +270,7 @@ export function createIndexer(options: IndexerOptions): Indexer {
   }
 
   function pump(): void {
-    while (running.size < QUEUE_CONCURRENCY) {
+    while (pauseDepth === 0 && running.size < QUEUE_CONCURRENCY) {
       const task = takeNext();
       if (!task) {
         return;
@@ -276,6 +280,11 @@ export function createIndexer(options: IndexerOptions): Indexer {
         .catch((error: Error) => log(`任务出错：${error.message}`))
         .finally(() => {
           running.delete(key);
+          if (running.size === 0) {
+            for (const wake of drainWaiters.splice(0)) {
+              wake();
+            }
+          }
           // 做的时候文件被换过了：给新的那份重做一次
           const again = rerun.get(key);
           if (again !== undefined) {
@@ -534,6 +543,23 @@ export function createIndexer(options: IndexerOptions): Indexer {
       return entries.get(id)?.abs;
     },
 
+    async pause() {
+      pauseDepth++;
+      if (pauseDepth > 1 || running.size === 0) {
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        drainWaiters.push(resolve);
+      });
+    },
+
+    resume() {
+      if (pauseDepth > 0) {
+        pauseDepth--;
+      }
+      pump();
+    },
+
     async close() {
       closing = true;
       for (const task of pending.values()) {
@@ -566,6 +592,10 @@ export interface Indexer {
   preview(id: string, size: PreviewSize): Promise<Buffer | undefined>;
   /** 原图的绝对路径 */
   originalPath(id: string): string | undefined;
+  /** 暂停后台处理：不再开始新任务，等在做的做完再返回 */
+  pause(): Promise<void>;
+  /** 恢复后台处理 */
+  resume(): void;
   /** 停止后台处理并保存索引 */
   close(): Promise<void>;
 }
