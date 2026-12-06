@@ -7,6 +7,7 @@ import type {
   Marks,
   PhotoDto,
   Progress,
+  ProjectList,
   Session,
 } from '../../shared/types';
 
@@ -54,6 +55,16 @@ export interface Api {
   reveal(id: string): Promise<void>;
   /** 重新扫描照片目录 */
   rescan(): Promise<Progress>;
+  /** 工程列表：哪个工程当前打开着，每个工程的张数和标记数 */
+  projects(): Promise<ProjectList>;
+  /** 新建工程并切过去。outputDir 不给就按"时间戳 文件夹名 筛选结果"的规则生成 */
+  createProject(photoRoot: string, outputDir?: string): Promise<ProjectList>;
+  /** 切换到这个工程。成功后服务器会推送 project 事件 */
+  openProject(id: string): Promise<ProjectList>;
+  /** 从列表里移除这个工程。不删任何文件 */
+  forgetProject(id: string): Promise<ProjectList>;
+  /** 调出系统的"选择文件夹"窗口。取消了 path 是 null；这个系统上做不了时带 unsupported */
+  pickFolder(): Promise<{ path: string | null; unsupported?: boolean }>;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -106,6 +117,15 @@ export function useApi(): Api {
       await request(`/api/reveal/${id}`, post());
     },
     rescan: () => request('/api/rescan', post()),
+    projects: () => request('/api/projects'),
+    createProject: (photoRoot, outputDir) =>
+      request(
+        '/api/projects',
+        post(outputDir === undefined ? { photoRoot } : { photoRoot, outputDir }),
+      ),
+    openProject: (id) => request(`/api/projects/${id}/open`, post()),
+    forgetProject: (id) => request(`/api/projects/${id}/forget`, post()),
+    pickFolder: () => request('/api/pick-folder', post()),
   };
 }
 

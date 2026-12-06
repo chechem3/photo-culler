@@ -6,6 +6,7 @@ import type {
   MarkFilter,
   PhotoDto,
   Progress,
+  ProjectList,
   Session,
   ThresholdPreset,
 } from '../shared/types';
@@ -25,6 +26,8 @@ import PinGate from './components/PinGate.vue';
 import LanPanel from './components/LanPanel.vue';
 import ApplyDialog from './components/ApplyDialog.vue';
 import HelpDialog from './components/HelpDialog.vue';
+import ProjectSwitcher from './components/ProjectSwitcher.vue';
+import NewProjectDialog from './components/NewProjectDialog.vue';
 
 const api = useApi();
 
@@ -52,14 +55,26 @@ const groups = ref<string[][]>([]);
 const progress = ref<Progress>(EMPTY_PROGRESS);
 /** 家人一起筛的状态。只在电脑上有用（口令只给电脑端） */
 const lan = ref<LanStatus | null>(null);
+/** 工程列表：哪个工程打开着，每个工程的张数和标记数。还没读到之前是 null */
+const projects = ref<ProjectList | null>(null);
+const NO_PROJECTS: ProjectList = { active: null, projects: [] };
+/** 新建工程的窗口 */
+const projectOpen = ref(false);
 
 const marks = useMarks(api, () => prefs.value.deviceName.trim() || '没起名的设备');
-const events = useEvents({ marks: onMarks, progress: onProgress, lan: onLan });
+const events = useEvents({ marks: onMarks, progress: onProgress, lan: onLan, project: onProject });
 
 // 手机：触屏，或者屏幕很窄。同一套页面换一种排法
 const coarse = useMedia('(pointer: coarse)');
 const narrow = useMedia('(max-width: 720px)');
 const mobile = computed(() => coarse.value || narrow.value);
+
+/** 一个工程都没打开：页面上只有工程列表和一句提示 */
+const noProject = computed(() => projects.value !== null && projects.value.active === null);
+const currentProject = computed(() => {
+  const list = projects.value;
+  return list ? (list.projects.find((project) => project.id === list.active) ?? null) : null;
+});
 
 const FILTERS: { value: MarkFilter; label: string }[] = [
   { value: 'all', label: '全部' },
@@ -111,6 +126,7 @@ async function enter(): Promise<void> {
       boot.value = 'gate';
       return;
     }
+    projects.value = await api.projects();
     if (isHost.value) {
       lan.value = await api.lan().catch(() => null);
     }
@@ -233,6 +249,11 @@ function onLan(): void {
     .catch(() => undefined);
 }
 
+/** 电脑切换了工程：照片、标记、界面偏好全换成新工程的，整页刷新最稳妥 */
+function onProject(): void {
+  window.location.reload();
+}
+
 // ---- 筛选和计数 ----
 
 const markOf = (photo: PhotoDto) => marks.marks.value[photo.id]?.mark;
@@ -258,6 +279,30 @@ const counts = computed(() => {
     }
   }
   return { keep, reject, unmarked: photos.value.length - keep - reject };
+});
+
+/**
+ * 给工程列表的数据。当前打开的工程用页面上的数（和顶栏的计数是同一份，标记一变就跟着变）；
+ * 别的工程页面不知道，用服务器读出来的。
+ */
+const switcherList = computed<ProjectList>(() => {
+  const list = projects.value;
+  if (!list || list.active === null) {
+    return list ?? NO_PROJECTS;
+  }
+  return {
+    ...list,
+    projects: list.projects.map((project) =>
+      project.id === list.active
+        ? {
+            ...project,
+            total: photos.value.length,
+            keep: counts.value.keep,
+            reject: counts.value.reject,
+          }
+        : project,
+    ),
+  };
 });
 
 const progressText = computed(() => {
@@ -376,6 +421,30 @@ async function rescan(): Promise<void> {
   }
 }
 
+// ---- 工程 ----
+
+async function switchTo(id: string): Promise<void> {
+  try {
+    // 切好了服务器会推送 project 事件，页面整页刷新；没切成就把服务器说的原因说出来
+    projects.value = await api.openProject(id);
+  } catch (error) {
+    showError(error);
+  }
+}
+
+async function forgetProject(id: string): Promise<void> {
+  try {
+    projects.value = await api.forgetProject(id);
+  } catch (error) {
+    showError(error);
+  }
+}
+
+/** 新工程建好了，服务器已经切过去并推送了 project 事件。这里再刷一次：推送万一没到也能进到新工程 */
+function created(): void {
+  window.location.reload();
+}
+
 // ---- 提示 ----
 
 const notice = ref('');
@@ -417,7 +486,7 @@ function onKey(event: KeyboardEvent): void {
   if (viewer.value || boot.value !== 'ready' || typing()) {
     return;
   }
-  if (lanOpen.value || applyOpen.value) {
+  if (lanOpen.value || applyOpen.value || projectOpen.value) {
     return;
   }
   if (event.key === '?') {
@@ -463,6 +532,14 @@ onBeforeUnmount(() => {
 
     <template v-else>
       <header v-if="!mobile" class="topbar">
+        <ProjectSwitcher
+          :list="switcherList"
+          :open="noProject"
+          can-manage
+          @switch="switchTo"
+          @forget="forgetProject"
+          @create="projectOpen = true"
+        />
         <h1>照片筛选器</h1>
         <nav class="seg" aria-label="只看哪种照片">
           <label v-for="option in FILTERS" :key="option.value">
@@ -540,6 +617,17 @@ onBeforeUnmount(() => {
           <span v-if="onlineText" class="online">{{ onlineText }}</span>
         </div>
         <div v-if="menuOpen" class="menu">
+          <!-- 窄窗口里的电脑：菜单里有工程切换器，切换和新建都能做 -->
+          <ProjectSwitcher
+            v-if="isHost"
+            :list="switcherList"
+            can-manage
+            @switch="switchTo"
+            @forget="forgetProject"
+            @create="projectOpen = true"
+          />
+          <!-- 家人的手机上只写当前工程的名字，没有列表 -->
+          <p v-else class="counts">工程：{{ currentProject?.name ?? '没有打开的工程' }}</p>
           <p class="counts">
             保留 {{ counts.keep }} · 删除 {{ counts.reject }} · 未标记 {{ counts.unmarked }}
           </p>
@@ -563,7 +651,12 @@ onBeforeUnmount(() => {
         </div>
       </header>
 
+      <main v-if="noProject" class="center">
+        <p>{{ isHost ? '打开一个工程，或者新建一个。' : '电脑上还没有打开工程。' }}</p>
+      </main>
+
       <PhotoGrid
+        v-else
         ref="grid"
         :photos="photos"
         :sessions="sessions"
@@ -612,6 +705,12 @@ onBeforeUnmount(() => {
       @error="showError"
     />
     <HelpDialog v-if="helpOpen" @close="helpOpen = false" />
+    <NewProjectDialog
+      v-if="projectOpen"
+      :list="projects ?? NO_PROJECTS"
+      @close="projectOpen = false"
+      @created="created"
+    />
 
     <p v-if="notice" class="toast" role="status">{{ notice }}</p>
   </div>

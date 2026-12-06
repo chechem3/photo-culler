@@ -125,4 +125,17 @@ describe('loadConfig', () => {
     await expect(load(['--port', '65536'])).rejects.toThrow(ConfigError);
     await expect(load(['--port', '1.5'])).rejects.toThrow(ConfigError);
   });
+
+  it('命令行给了 --root、--out 时记下原始值，工程功能靠它判断"随 --root 新建"', async () => {
+    mkdirSync(path.join(cwd, '出行'));
+    const cfg = await load(['--root', path.join(cwd, '出行'), '--out', path.join(cwd, '别处')]);
+    expect(cfg.cliRoot).toBe(path.join(cwd, '出行'));
+    expect(cfg.cliOut).toBe(path.join(cwd, '别处'));
+  });
+
+  it('没给 --root、--out 时这两个字段是 undefined', async () => {
+    const cfg = await load();
+    expect(cfg.cliRoot).toBeUndefined();
+    expect(cfg.cliOut).toBeUndefined();
+  });
 });

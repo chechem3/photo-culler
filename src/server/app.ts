@@ -15,30 +15,33 @@ import {
   PIN_DIGITS,
   type PreviewSize,
 } from '../shared/constants';
-import type { Health, PhotoDto } from '../shared/types';
-import type { Apply } from './apply';
+import type { Health, Marks, PhotoDto, Progress, ProjectList } from '../shared/types';
+import type { Mark } from '../shared/types';
 import { COOKIE_NAME, remoteAddress, type Auth } from './auth';
 import type { Events } from './events';
 import { groups, similar, splitSessions, type GroupPhoto } from './grouping';
 import type { IndexedPhoto, Indexer } from './indexer';
 import type { Lan } from './lan';
-import type { MarkStore } from './marks';
 import type { Opener } from './opener';
+import { ProjectError, ProjectNotFoundError, type Projects } from './projects';
+import { WorkspaceBusyError, type ApplyState, type Workspace } from './workspace';
 
 export interface AppDeps {
-  namespace: string;
   /** 打包后的页面目录（绝对路径） */
   staticDir: string;
-  indexer: Indexer;
-  marks: MarkStore;
-  apply: Apply;
-  /** 调系统程序：看图软件、资源管理器 */
+  /** 当前打开的工程。照片相关的接口每次请求都从这里取；一个都没打开时返回空 */
+  workspace: Workspace;
+  /** 工程列表：新建、切换、移除 */
+  projects: Projects;
+  /** 调系统程序：看图软件、资源管理器、选择文件夹的窗口 */
   opener: Opener;
   /** 这次请求是不是来自电脑本机。手机（局域网）来的只能浏览和标记 */
   isHost: (c: Context) => boolean;
   lan: Lan;
   auth: Auth;
   events: Events;
+  /** 整理照片前后各记一笔：整理的时候不让切换工程 */
+  applyState: ApplyState;
   /** 只给测试用：加一个必然出错的接口，验证出错时的返回 */
   debugError?: boolean;
 }
@@ -67,6 +70,9 @@ const MIME: Record<string, string> = {
 
 /** 照片 id 的样子：相对路径 SHA-1 的前 16 位 */
 const ID_PATTERN = /^[0-9a-f]{16}$/;
+
+/** 没有打开的工程时，进度接口回答"没在处理" */
+const IDLE: Progress = { total: 0, indexed: 0, thumbs: 0, previews: 0, failed: 0, done: true };
 
 /** 读页面目录里的一个文件。路径跑到目录外面、或者文件不存在时返回 undefined。 */
 async function serveFile(root: string, urlPath: string): Promise<Response | undefined> {
@@ -159,6 +165,12 @@ const applyBody = z.object({
   dryRun: z.boolean({ error: 'dryRun 要是 true 或 false' }).default(true),
 });
 
+const projectBody = z.object({
+  photoRoot: z.string().trim().min(1, { error: 'photoRoot（照片文件夹）不能为空' }),
+  // 不给就按"时间戳 文件夹名 筛选结果"的规则生成
+  outputDir: z.string().trim().min(1, { error: 'outputDir（筛选结果文件夹）不能为空' }).optional(),
+});
+
 const lanBody = z
   .object({
     enabled: z.boolean({ error: 'enabled 要是 true 或 false' }).optional(),
@@ -198,10 +210,22 @@ function cacheControl(c: Context): string {
   return c.req.query('v') !== undefined ? 'private, max-age=31536000, immutable' : 'no-cache';
 }
 
+function countMarked(marks: Marks, mark: Mark): number {
+  let count = 0;
+  for (const entry of Object.values(marks)) {
+    if (entry.mark === mark) {
+      count++;
+    }
+  }
+  return count;
+}
+
 export function createApp(deps: AppDeps): Hono {
   const app = new Hono();
   const indexFile = path.join(deps.staticDir, 'index.html');
-  const { indexer } = deps;
+
+  /** 当前打开的工程；一个都没打开时是 null，照片相关的接口按计划返回空 */
+  const cur = () => deps.workspace.current();
 
   /** 接口给页面的照片信息，不带相似度特征（那是分组时才用的内部数据） */
   const toDto = (photo: IndexedPhoto): PhotoDto => {
@@ -211,7 +235,7 @@ export function createApp(deps: AppDeps): Hono {
   };
 
   /** 分组的输入：算出特征的照片，特征从 base64 还原成字节 */
-  const forGrouping = (): GroupPhoto[] => {
+  const forGrouping = (indexer: Indexer): GroupPhoto[] => {
     const result: GroupPhoto[] = [];
     for (const photo of indexer.listPhotos()) {
       if (photo.feature) {
@@ -234,23 +258,25 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   /** 原图的绝对路径：id 不认识，或者文件已经不在了，都返回 undefined */
-  const originalFile = async (id: string): Promise<string | undefined> => {
+  const originalFile = async (indexer: Indexer, id: string): Promise<string | undefined> => {
     const file = ID_PATTERN.test(id) ? indexer.originalPath(id) : undefined;
     return file && (await stat(file).catch(() => undefined))?.isFile() ? file : undefined;
   };
 
-  const hasPhoto = (id: string) =>
+  const hasPhoto = (indexer: Indexer, id: string) =>
     ID_PATTERN.test(id) && indexer.listPhotos().some((photo) => photo.id === id);
   const noSuchPhoto = (c: Context) => c.json({ error: '没有这张照片' }, 404);
 
-  app.get('/api/health', (c) =>
-    c.json<Health>({
+  app.get('/api/health', (c) => {
+    const open = cur();
+    return c.json<Health>({
       ok: true,
-      namespace: deps.namespace,
+      namespace: open?.namespace ?? '',
       isHost: deps.isHost(c),
       lan: { enabled: deps.lan.enabled() },
-    }),
-  );
+      project: open ? { id: open.project.id, name: open.project.name } : null,
+    });
+  });
 
   // 手机进来的请求必须先登录。页面文件、健康检查和登录接口不用
   const OPEN_API = new Set(['/api/health', '/api/lan/login']);
@@ -316,57 +342,145 @@ export function createApp(deps: AppDeps): Hono {
     });
   }
 
-  // ---- 照片数据 ----
+  // ---- 工程 ----
 
-  app.get('/api/progress', (c) => c.json(indexer.progress()));
+  /** 工程列表。当前打开的工程用活数据：它的索引器和标记在内存里，可能比磁盘上的新 */
+  const projectList = async (): Promise<ProjectList> => {
+    const list = await deps.projects.list();
+    const open = cur();
+    if (!open) {
+      return list;
+    }
+    const marks = open.marks.all();
+    return {
+      ...list,
+      projects: list.projects.map((item) =>
+        item.id === open.project.id
+          ? {
+              ...item,
+              missing: false,
+              total: open.indexer.listPhotos().length,
+              keep: countMarked(marks, 'keep'),
+              reject: countMarked(marks, 'reject'),
+            }
+          : item,
+      ),
+    };
+  };
 
-  app.get('/api/photos', (c) => c.json(indexer.listPhotos().map(toDto)));
+  /** 工程换了：告诉所有页面（电脑和手机）整页刷新 */
+  const announce = (id: string | null): void => {
+    const open = id === null ? undefined : cur();
+    if (open && open.project.id === id) {
+      deps.events.broadcast('project', { id, name: open.project.name });
+    }
+  };
 
-  app.get('/api/sessions', (c) => c.json(splitSessions(indexer.listPhotos())));
+  app.get('/api/projects', async (c) => c.json(await projectList()));
+
+  app.post('/api/projects', hostOnly, zValidator('json', projectBody, invalid), async (c) => {
+    const { photoRoot, outputDir } = c.req.valid('json');
+    const list = await deps.projects.create(photoRoot, outputDir);
+    announce(list.active);
+    return c.json(await projectList());
+  });
+
+  app.post('/api/projects/:id/open', hostOnly, async (c) => {
+    const before = deps.projects.active()?.id;
+    const list = await deps.projects.open(c.req.param('id'));
+    // 它本来就是当前工程：什么都不发生，也就不惊动页面
+    if (list.active !== before) {
+      announce(list.active);
+    }
+    return c.json(await projectList());
+  });
+
+  app.post('/api/projects/:id/forget', hostOnly, async (c) => {
+    await deps.projects.forget(c.req.param('id'));
+    return c.json(await projectList());
+  });
+
+  app.post('/api/pick-folder', hostOnly, async (c) => {
+    try {
+      return c.json({ path: (await deps.opener.pickFolder()) ?? null });
+    } catch (error) {
+      // 这个系统上做不了，或者窗口没能调出来：页面上只留"自己填路径"这一条路
+      console.error(`没能调出选择文件夹的窗口：${(error as Error).message}`);
+      return c.json({ path: null, unsupported: true });
+    }
+  });
+
+  // ---- 照片数据（都属于当前打开的工程） ----
+
+  app.get('/api/progress', (c) => c.json(cur()?.indexer.progress() ?? IDLE));
+
+  app.get('/api/photos', (c) => c.json(cur()?.indexer.listPhotos().map(toDto) ?? []));
+
+  app.get('/api/sessions', (c) => {
+    const photos = cur()?.indexer.listPhotos();
+    return c.json(photos ? splitSessions(photos) : []);
+  });
 
   app.get('/api/groups', zValidator('query', groupsQuery, invalid), (c) => {
+    const open = cur();
+    if (!open) {
+      return c.json([]);
+    }
     const { threshold = GROUP_THRESHOLDS[DEFAULT_THRESHOLD_NAME] } = c.req.valid('query');
-    return c.json(groups(forGrouping(), threshold));
+    return c.json(groups(forGrouping(open.indexer), threshold));
   });
 
   app.get('/api/photos/:id/similar', zValidator('query', similarQuery, invalid), (c) => {
+    const open = cur();
     const id = c.req.param('id');
-    if (!hasPhoto(id)) {
+    if (!open || !hasPhoto(open.indexer, id)) {
       return noSuchPhoto(c);
     }
     const { threshold = GROUP_THRESHOLDS[DEFAULT_THRESHOLD_NAME], limit = 8 } =
       c.req.valid('query');
-    return c.json(similar(id, forGrouping(), threshold, limit));
+    return c.json(similar(id, forGrouping(open.indexer), threshold, limit));
   });
 
-  app.get('/api/marks', (c) => c.json({ marks: deps.marks.all() }));
+  app.get('/api/marks', (c) => c.json({ marks: cur()?.marks.all() ?? {} }));
 
   app.post('/api/marks', zValidator('json', marksBody, invalid), async (c) => {
+    const open = cur();
     const { ids, mark, by } = c.req.valid('json');
-    if (!ids.every(hasPhoto)) {
+    if (!open || !ids.every((id) => hasPhoto(open.indexer, id))) {
       return noSuchPhoto(c);
     }
-    const changed = await deps.marks.set(ids, mark, by);
+    const changed = await open.marks.set(ids, mark, by);
     // 立刻告诉所有在线的设备（发起的这一台也走推送，省得它自己猜）
     if (changed.length > 0) {
       deps.events.broadcast('marks', { ids: changed });
     }
-    return c.json({ marks: deps.marks.all() });
+    return c.json({ marks: open.marks.all() });
   });
 
   app.post('/api/apply', hostOnly, zValidator('json', applyBody, invalid), async (c) => {
-    const result = await deps.apply.run(c.req.valid('json'));
-    if (!result.dryRun && result.moved > 0) {
-      // 有照片挪走了，索引要跟上，页面上才不会继续显示它们
-      await deps.indexer.rescan().catch((error: Error) => {
-        console.error(`整理照片之后重新扫描出错：${error.message}`);
-      });
+    const open = cur();
+    if (!open) {
+      return c.json({ error: '没有打开的工程' }, 400);
     }
-    return c.json(result);
+    // 整理期间不让切换工程：记上一笔，切完（或出错）再记掉
+    deps.applyState.begin();
+    try {
+      const result = await open.apply.run(c.req.valid('json'));
+      if (!result.dryRun && result.moved > 0) {
+        // 有照片挪走了，索引要跟上，页面上才不会继续显示它们
+        await open.indexer.rescan().catch((error: Error) => {
+          console.error(`整理照片之后重新扫描出错：${error.message}`);
+        });
+      }
+      return c.json(result);
+    } finally {
+      deps.applyState.end();
+    }
   });
 
   app.post('/api/open/:id', hostOnly, async (c) => {
-    const file = await originalFile(c.req.param('id'));
+    const open = cur();
+    const file = open ? await originalFile(open.indexer, c.req.param('id')) : undefined;
     if (!file) {
       return noSuchPhoto(c);
     }
@@ -375,7 +489,8 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.post('/api/reveal/:id', hostOnly, async (c) => {
-    const file = await originalFile(c.req.param('id'));
+    const open = cur();
+    const file = open ? await originalFile(open.indexer, c.req.param('id')) : undefined;
     if (!file) {
       return noSuchPhoto(c);
     }
@@ -384,14 +499,18 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.post('/api/rescan', hostOnly, async (c) => {
-    await indexer.rescan();
-    return c.json(indexer.progress());
+    const open = cur();
+    if (!open) {
+      return c.json(IDLE);
+    }
+    await open.indexer.rescan();
+    return c.json(open.indexer.progress());
   });
 
   // ---- 图片 ----
 
   app.get('/img/thumb/:id', async (c) => {
-    const data = await indexer.thumb(c.req.param('id'));
+    const data = await cur()?.indexer.thumb(c.req.param('id'));
     return data
       ? new Response(bytesView(data), {
           headers: {
@@ -405,7 +524,7 @@ export function createApp(deps: AppDeps): Hono {
 
   app.get('/img/preview/:id', zValidator('query', previewQuery, invalid), async (c) => {
     const { size = 1600 } = c.req.valid('query');
-    const data = await indexer.preview(c.req.param('id'), size);
+    const data = await cur()?.indexer.preview(c.req.param('id'), size);
     return data
       ? new Response(bytesView(data), {
           headers: {
@@ -418,7 +537,8 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.get('/img/original/:id', async (c) => {
-    const file = await originalFile(c.req.param('id'));
+    const open = cur();
+    const file = open ? await originalFile(open.indexer, c.req.param('id')) : undefined;
     const info = file ? await stat(file).catch(() => undefined) : undefined;
     if (!file || !info) {
       return noSuchPhoto(c);
@@ -458,6 +578,13 @@ export function createApp(deps: AppDeps): Hono {
   app.onError((error, c) => {
     if (error instanceof HTTPException) {
       return error.getResponse();
+    }
+    // 工程的规则没满足：400；没有这个工程：404。都带上原因
+    if (error instanceof ProjectNotFoundError) {
+      return c.json({ error: error.message }, 404);
+    }
+    if (error instanceof ProjectError || error instanceof WorkspaceBusyError) {
+      return c.json({ error: error.message }, 400);
     }
     console.error(`处理 ${c.req.method} ${c.req.path} 时出错：`, error);
     return c.json({ error: '服务器内部错误' }, 500);

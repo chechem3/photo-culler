@@ -1,6 +1,7 @@
 /**
  * 验收脚本（npm run check）：照计划里的验收项，拿真实照片把整个工具过一遍。
- * 对应 AC-4 到 AC-15、AC-17、AC-18、AC-20；AC-16 和 AC-19 是人工走查，步骤写在 README 里。
+ * 对应 photo_culler 的 AC-4 到 AC-15、AC-17、AC-18、AC-20，和 photo_culler_projects 的 AC-P1 到
+ * AC-P7、AC-P9；AC-16、AC-19、AC-P8、AC-P10 是人工走查，步骤写在 README 里。
  *
  * 照片目录只读：状态和输出都放在临时目录里，跑完就删，不碰平时的标记和筛选结果。
  * 和计划记录的那批照片绑定的数字（张数、会话、分组的组数）写在前面的常量里；
@@ -14,10 +15,18 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import sharp from 'sharp';
 import { promisify } from 'node:util';
-import type { LanStatus, Marks, PhotoDto, Progress, Session } from '../src/shared/types';
+import type {
+  ApplyResult,
+  LanStatus,
+  Marks,
+  PhotoDto,
+  Progress,
+  ProjectList,
+  Session,
+} from '../src/shared/types';
 import { type Config, loadConfig, projectRoot } from '../src/server/config';
 import { type RunningServer, startServer } from '../src/server/server';
-import { pathsFor } from '../src/server/storage';
+import { namespace, pathsFor } from '../src/server/storage';
 import { lanAddress, makeJpeg, readUntil, wallClock } from '../test/fixtures';
 
 /** 计划里记录的那批照片（2026-12-05）：张数、各会话的张数、像素尺寸 */
@@ -196,9 +205,13 @@ async function main(): Promise<void> {
   const tsxCli = path.join(root, 'node_modules', 'tsx', 'dist', 'cli.mjs');
   const entry = path.join(root, 'src', 'server', 'main.ts');
 
-  /** 命令行参数：照片目录默认是项目里的"原始照片"，状态和输出必须明说，绝不落到项目里默认的位置 */
-  const argsFor = (dirs: { root?: string; state: string; out: string }) => {
-    const args = ['--state', dirs.state, '--out', dirs.out];
+  /** 命令行参数：照片目录默认是项目里的"原始照片"，状态必须明说，绝不落到项目里默认的位置；
+   *  输出目录不给就不传 --out（工程的验收里有几项要看"按规则自动生成"） */
+  const argsFor = (dirs: { root?: string; state: string; out?: string }) => {
+    const args = ['--state', dirs.state];
+    if (dirs.out) {
+      args.push('--out', dirs.out);
+    }
     if (dirs.root) {
       args.unshift('--root', dirs.root);
     }
@@ -206,7 +219,7 @@ async function main(): Promise<void> {
   };
 
   /** 在这个进程里起一个服务（端口由系统分配） */
-  async function launch(dirs: { root?: string; state: string; out: string }) {
+  async function launch(dirs: { root?: string; state: string; out?: string }) {
     const config = await loadConfig([...argsFor(dirs), '--port', '0', '--no-open'], {
       baseDir: root,
     });
@@ -216,7 +229,7 @@ async function main(): Promise<void> {
   }
 
   /** 另起一个进程跑真正的入口（main.ts），在 outside 这个目录下启动，等它退出 */
-  function runEntry(dirs: { root?: string; state: string; out: string }, outside: string) {
+  function runEntry(dirs: { root?: string; state: string; out?: string }, outside: string) {
     const child = spawn(
       process.execPath,
       [tsxCli, entry, ...argsFor(dirs), '--port', '0', '--no-open'],
@@ -876,6 +889,421 @@ async function main(): Promise<void> {
       child.kill();
       await new Promise((resolve) => child.once('exit', resolve));
       return `在 ${tmp} 下启动，实际地址 ${url}，页面和接口都正常`;
+    });
+
+    // ---- 工程（计划 photo_culler_projects）。状态目录是空的，照片都是临时目录里的合成照片 ----
+
+    const projectState = path.join(tmp, 'state-projects');
+    const projectOut = path.join(tmp, 'out-projects');
+    const listProjects = (url: string) => getJson<ProjectList>(url, '/api/projects');
+    const byName = (list: ProjectList, name: string) => {
+      const found = list.projects.find((project) => project.name === name);
+      must(found, `工程列表里没有「${name}」`);
+      return found;
+    };
+    /** 造一个照片文件夹（count 张合成照片），放在临时目录的最上面一层，返回它的绝对路径 */
+    async function makeFolder(name: string, count = 2): Promise<string> {
+      const dir = path.join(tmp, name);
+      await mkdir(dir, { recursive: true });
+      const jpeg = await makeJpeg({
+        width: 320,
+        height: 200,
+        takenAt: wallClock(0),
+        offset: '+08:00',
+      });
+      for (let i = 0; i < count; i++) {
+        await writeFile(path.join(dir, `${i}.jpg`), jpeg);
+      }
+      return dir;
+    }
+    /** 等照片清单凑够 count 张 */
+    async function waitCount(url: string, count: number): Promise<PhotoDto[]> {
+      for (let i = 0; i < 400; i++) {
+        const photos = await getJson<PhotoDto[]>(url, '/api/photos');
+        if (photos.length >= count) {
+          return photos;
+        }
+        await sleep(25);
+      }
+      throw new CheckFailed(`照片清单没有凑够 ${count} 张`);
+    }
+    /** 工程验收用的那个服务。中途会重启几次，所以放在变量里 */
+    let workspace: { server: RunningServer; config: Config } | undefined;
+
+    await run('AC-P1', '第一次运行：配置里的照片目录变成第一个工程', async () => {
+      workspace = await launch({ state: projectState, out: projectOut });
+      const { url } = workspace.server;
+      const list = await listProjects(url);
+      must(
+        list.projects.length === 1,
+        `第一次运行应该正好一个工程，现在是 ${list.projects.length} 个`,
+      );
+      const only = list.projects[0]!;
+      must(only.name === path.basename(photoRoot), `工程的名字是「${only.name}」，应该是文件夹名`);
+      must(
+        only.outputDir === workspace.config.outputDir,
+        `筛选结果的位置是 ${only.outputDir}，应该沿用配置里的`,
+      );
+      must(list.active === only.id, '它不是当前工程');
+      const { project } = await getJson<{ project: unknown }>(url, '/api/health');
+      must(
+        JSON.stringify(project) === JSON.stringify({ id: only.id, name: only.name }),
+        `健康检查里的工程不对：${JSON.stringify(project)}`,
+      );
+      // 照片、标记、应用筛选照常可用
+      const { photos } = await waitPhotos(url, 10_000);
+      must(
+        (await post(url, '/api/marks', { ids: [photos[0]!.id], mark: 'keep', by: '验收脚本' })).ok,
+        '标记没存上',
+      );
+      const preview = await post(url, '/api/apply', { dryRun: true });
+      const plan = ((await preview.json()) as { plan: unknown[] }).plan;
+      must(preview.ok && plan.length === 1, `预览应该列出 1 张，返回 ${preview.status}`);
+      return `一个工程「${only.name}」，筛选结果沿用配置里的位置；照片、标记、应用筛选照常可用`;
+    });
+
+    let folderA: string | undefined;
+    let folderB: string | undefined;
+
+    await run('AC-P2', '新建工程并切过去：照片和标记各是各的，筛选结果按规则放在旁边', async () => {
+      must(!!workspace, 'AC-P1 没跑成，没有可用的服务');
+      const { url } = workspace.server;
+      folderA = await makeFolder('proj-A', 3);
+      folderB = await makeFolder('proj-B', 2);
+      const created = await post(url, '/api/projects', { photoRoot: folderA });
+      // 响应体只能读一次：先读出来，再判断
+      const afterA = (await created.json()) as ProjectList;
+      must(created.ok, `新建工程返回 ${created.status}：${JSON.stringify(afterA)}`);
+      const pa = byName(afterA, 'proj-A');
+      must(afterA.active === pa.id, '新建以后它不是当前工程');
+      must(
+        path.dirname(pa.outputDir) === tmp &&
+          /^\d{8}-\d{4} proj-A 筛选结果$/.test(path.basename(pa.outputDir)),
+        `筛选结果的位置不符合"时间戳 文件夹名 筛选结果"：${pa.outputDir}`,
+      );
+      must(!existsSync(pa.outputDir), '筛选结果文件夹此刻不该建出来');
+      const photosA = await waitCount(url, 3);
+      must(
+        (await post(url, '/api/marks', { ids: [photosA[0]!.id], mark: 'keep', by: '验收脚本' })).ok,
+        'A 的标记没存上',
+      );
+      const createdB = await post(url, '/api/projects', { photoRoot: folderB });
+      must(createdB.ok, `新建工程 B 返回 ${createdB.status}`);
+      const pb = byName((await createdB.json()) as ProjectList, 'proj-B');
+      must((await listProjects(url)).active === pb.id, 'B 不是当前工程');
+      await waitCount(url, 2);
+      // 现在是 B 的 2 张（A 有 3 张）
+      must(
+        (await getJson<PhotoDto[]>(url, '/api/photos')).length === 2,
+        '切到 B 以后清单不是 2 张',
+      );
+      must(
+        Object.keys((await getJson<{ marks: Marks }>(url, '/api/marks')).marks).length === 0,
+        'B 里看到了 A 的标记',
+      );
+      const back = await post(url, `/api/projects/${pa.id}/open`);
+      must(
+        back.ok && ((await back.json()) as ProjectList).active === pa.id,
+        `切回 A 返回 ${back.status}`,
+      );
+      await waitCount(url, 3);
+      const marks = (await getJson<{ marks: Marks }>(url, '/api/marks')).marks;
+      must(marks[photosA[0]!.id]?.mark === 'keep', '切回 A 之后 A 的标记不在了');
+      return `A、B 各有各的照片和标记；A 的筛选结果在 ${pa.outputDir}，还没建出来；切回 A 标记还在`;
+    });
+
+    await run('AC-P3', '不让建的几种情况都是 400，列表不变', async () => {
+      must(!!workspace && !!folderA && !!folderB, '前面的工程验收没跑成');
+      const { url } = workspace.server;
+      const folderC = await makeFolder('proj-C', 0);
+      await waitDone(url, 60_000);
+      const before = await listProjects(url);
+      // tmp 里放着状态目录 state-projects
+      const cases: [string, unknown][] = [
+        ['同一个文件夹再建一次', { photoRoot: folderA }],
+        ['文件夹不存在', { photoRoot: path.join(tmp, '不存在的文件夹') }],
+        ['筛选结果在照片文件夹里面', { photoRoot: folderC, outputDir: path.join(folderC, '结果') }],
+        ['状态目录在照片文件夹里面', { photoRoot: tmp }],
+      ];
+      const reasons: string[] = [];
+      for (const [label, body] of cases) {
+        const res = await post(url, '/api/projects', body);
+        const { error } = (await res.json()) as { error?: string };
+        must(
+          res.status === 400 && !!error,
+          `${label}：返回 ${res.status}（要求 400），error 是「${error}」`,
+        );
+        reasons.push(label);
+      }
+      must(
+        JSON.stringify(await listProjects(url)) === JSON.stringify(before),
+        '被拒绝之后列表变了',
+      );
+      must((await listFiles(folderB)).length === 2, 'B 的照片目录被动了');
+      return `${reasons.join('、')}：都是 400 并说明原因，列表没变`;
+    });
+
+    await run('AC-P4', '切换工程：推送 project 事件；重启后打开最后切换到的', async () => {
+      must(!!workspace && !!folderB, '前面的工程验收没跑成');
+      const { url } = workspace.server;
+      const list = await listProjects(url);
+      const pa = byName(list, 'proj-A');
+      const pb = byName(list, 'proj-B');
+      const other = (await fetch(`${url}api/events`)).body!.getReader();
+      await readUntil(other, 'event: hello');
+      const started = performance.now();
+      const switched = await post(url, `/api/projects/${pb.id}/open`);
+      must(switched.ok, `切换返回 ${switched.status}`);
+      const text = await readUntil(other, 'event: project');
+      must(text.includes(pb.id), `project 事件里没有 B：${text.slice(-200)}`);
+      must(performance.now() - started < 1000, 'project 事件超过 1 秒才到');
+      await other.cancel();
+      await waitCount(url, 2);
+      must(
+        JSON.stringify((await getJson<{ project: unknown }>(url, '/api/health')).project) ===
+          JSON.stringify({ id: pb.id, name: 'proj-B' }),
+        '健康检查里的工程不是 B',
+      );
+      // 重启：打开的应该是最后切换到的 B
+      await workspace.server.close();
+      workspace = await launch({ state: projectState, out: projectOut });
+      const reopened = await listProjects(workspace.server.url);
+      must(reopened.active === pb.id, '重启后打开的不是最后切换到的 B');
+      must(
+        reopened.projects.find((project) => project.id === pa.id)?.keep === 1,
+        '重启后列表里 A 的标记数不是 1',
+      );
+      await waitCount(workspace.server.url, 2);
+      return '另一个客户端 1 秒内收到 project 事件；重启后打开的是 B，A 的标记数还在';
+    });
+
+    await run(
+      'AC-P6',
+      '找不到文件夹：标出来、切不过去；重启后打开第一个找得到的，都没有就空着',
+      async () => {
+        must(!!workspace && !!folderA && !!folderB, '前面的工程验收没跑成');
+        const { url } = workspace.server;
+        const list = await listProjects(url);
+        const pa = byName(list, 'proj-A');
+        const pb = byName(list, 'proj-B');
+        must(list.active === pb.id, '这一项要从 B 是当前工程开始');
+        // A 不是当前工程：把它的文件夹改名
+        await rename(folderA, `${folderA}-moved`);
+        const missing = await listProjects(url);
+        const gone = missing.projects.find((project) => project.id === pa.id);
+        must(gone?.missing === true && gone.total === null, 'A 没有标成"找不到文件夹"');
+        must(missing.active === pb.id, 'A 找不到影响了当前工程');
+        must(
+          (await post(url, `/api/projects/${pa.id}/open`)).status === 400,
+          '找不到文件夹的工程居然切过去了',
+        );
+        must((await listProjects(url)).active === pb.id, '切不过去的时候当前工程变了');
+        // 当前工程 B 的文件夹也没了：重启后打开列表里第一个找得到的（配置里的照片目录）
+        await waitDone(url, 60_000);
+        await rename(folderB, `${folderB}-moved`);
+        await workspace.server.close();
+        workspace = await launch({ state: projectState, out: projectOut });
+        const firstFound = byName(missing, path.basename(photoRoot));
+        must(
+          (await listProjects(workspace.server.url)).active === firstFound.id,
+          '重启后打开的不是列表里第一个找得到的工程',
+        );
+
+        // 换一个全新的状态目录，让所有工程都找不到：--root 建一个，再建一个并切过去
+        const x = await makeFolder('proj-X', 1);
+        const y = await makeFolder('proj-Y', 1);
+        const alone = await launch({
+          root: x,
+          state: path.join(tmp, 'state-alone'),
+        });
+        try {
+          must((await post(alone.server.url, '/api/projects', { photoRoot: y })).ok, '新建 Y 失败');
+          await waitCount(alone.server.url, 1);
+          await waitDone(alone.server.url, 60_000);
+          await alone.server.close();
+          await rename(y, `${y}-moved`);
+          await rename(x, `${x}-moved`);
+          const empty = await launch({
+            state: path.join(tmp, 'state-alone'),
+            out: path.join(tmp, 'out-alone'),
+          });
+          try {
+            const all = await listProjects(empty.server.url);
+            must(all.active === null, '都找不到的时候居然打开了工程');
+            must(
+              all.projects.every((project) => project.missing),
+              '有工程没标成"找不到文件夹"',
+            );
+            must(
+              (await getJson<PhotoDto[]>(empty.server.url, '/api/photos')).length === 0,
+              '都找不到的时候照片清单不是空的',
+            );
+            const applied = await post(empty.server.url, '/api/apply', { dryRun: false });
+            must(
+              applied.status === 400,
+              `都找不到的时候应用筛选返回 ${applied.status}（要求 400）`,
+            );
+          } finally {
+            await empty.server.close();
+          }
+        } finally {
+          await alone.server.close().catch(() => undefined);
+        }
+        return 'A 找不到：标出来、切过去 400、当前工程不变；都找不到以后重启 active 是 null、照片 []、应用筛选 400';
+      },
+    );
+
+    await run(
+      'AC-P5',
+      '移除工程：只是不再显示，文件都在；当前工程和最后一个工程移不掉',
+      async () => {
+        must(!!workspace && !!folderA, '前面的工程验收没跑成');
+        const { url } = workspace.server;
+        const list = await listProjects(url);
+        const pa = byName(list, 'proj-A');
+        const pb = byName(list, 'proj-B');
+        const configProject = byName(list, path.basename(photoRoot));
+        must(
+          list.projects.length === 3 && list.active === configProject.id,
+          '这一项要从三个工程开始',
+        );
+        // A 的标记文件和照片（上一项里改过名，叫 proj-A-moved）
+        const marksFile = pathsFor(projectState, namespace(pa.photoRoot)).marksFile;
+        must(existsSync(marksFile), 'A 应该有标记文件');
+        const marksBefore = await readFile(marksFile, 'utf8');
+        const movedA = `${folderA}-moved`;
+        const photosBefore = JSON.stringify(await listFiles(movedA));
+        // 当前打开的工程移不掉（这时列表里还有三个）
+        must(
+          (await post(url, `/api/projects/${configProject.id}/forget`)).status === 400,
+          '当前打开的工程居然能移除',
+        );
+        // 移除 A（不是当前工程）：照片、标记、筛选结果文件夹都原样留着
+        const forgotA = await post(url, `/api/projects/${pa.id}/forget`);
+        must(forgotA.ok, `移除 A 返回 ${forgotA.status}`);
+        const afterA = (await forgotA.json()) as ProjectList;
+        must(!afterA.projects.some((project) => project.id === pa.id), '移除以后 A 还在列表里');
+        must(JSON.stringify(await listFiles(movedA)) === photosBefore, 'A 的照片目录变了');
+        must((await readFile(marksFile, 'utf8')) === marksBefore, 'A 的标记文件变了');
+        must((await listIfAny(pa.outputDir)).length === 0, 'A 的筛选结果文件夹多了东西');
+        // B 也找不到文件夹：一样可以移除
+        must((await post(url, `/api/projects/${pb.id}/forget`)).status === 200, 'B 移不掉');
+        must((await listProjects(url)).projects.length === 1, '移完应该只剩一个工程');
+        // 列表里只剩它一个：移不掉
+        const last = await post(url, `/api/projects/${configProject.id}/forget`);
+        must(
+          last.status === 400 && ((await last.json()) as { error: string }).error.includes('至少'),
+          `只剩一个工程时移除返回 ${last.status}（要求 400）`,
+        );
+        return '移除别的工程：列表少一个，它的照片、标记、筛选结果文件夹都没变；当前工程和最后一个工程都是 400';
+      },
+    );
+
+    await run('AC-P7', '登录了的手机也不能新建、切换、移除工程，也不能选文件夹', async () => {
+      const ip = lanAddress();
+      if (!ip) {
+        throw new Skipped('本机没有局域网地址');
+      }
+      must(!!workspace, '前面的工程验收没跑成，没有可用的服务');
+      const { server } = workspace;
+      const on = await post(server.url, '/api/lan', { enabled: true });
+      const status = (await on.json()) as LanStatus;
+      must(status.enabled && !!status.pin, '没能开启家人一起筛');
+      const lanBase = `http://${ip}:${server.port}`;
+      const login = await post(lanBase, '/api/lan/login', { pin: status.pin });
+      must(login.status === 200, `口令对了却返回 ${login.status}`);
+      const cookie = login.headers.get('set-cookie')?.split(';')[0];
+      must(!!cookie, '登录成功却没给 Cookie');
+      const before = await listProjects(server.url);
+      const current = before.projects.find((project) => project.id === before.active)!;
+      const cases: [string, unknown][] = [
+        ['/api/projects', { photoRoot: path.join(tmp, 'proj-P7') }],
+        [`/api/projects/${current.id}/open`, {}],
+        [`/api/projects/${current.id}/forget`, {}],
+        ['/api/pick-folder', {}],
+      ];
+      for (const [route, body] of cases) {
+        const res = await post(lanBase, route, body, { cookie: cookie! });
+        must(res.status === 403, `${route} 从登录了的手机调用返回 ${res.status}（要求 403）`);
+      }
+      must(
+        JSON.stringify(await listProjects(server.url)) === JSON.stringify(before),
+        '手机调用之后列表变了',
+      );
+      must(!existsSync(path.join(tmp, 'proj-P7')), '新建工程被受理了');
+      await post(server.url, '/api/lan', { enabled: false });
+      return '四个接口都是 403，列表没变；没到调系统窗口那一步';
+    });
+
+    await run('AC-P9', '用 --root 启动：打开或新建这个文件夹的工程；--out 的两种用法', async () => {
+      const root = await makeFolder('proj-root', 1);
+      // 全新的状态目录，没给 --out：新建的工程按时间戳规则
+      const first = await launch({ root, state: path.join(tmp, 'state-p9') });
+      try {
+        const list = await listProjects(first.server.url);
+        must(
+          list.projects.length === 1 && list.projects[0]!.name === 'proj-root',
+          '打开的不是这个文件夹的工程',
+        );
+        must(
+          path.dirname(list.projects[0]!.outputDir) === tmp &&
+            /^\d{8}-\d{4} proj-root 筛选结果$/.test(path.basename(list.projects[0]!.outputDir)),
+          `筛选结果的位置不符合规则：${list.projects[0]!.outputDir}`,
+        );
+        must(list.active === list.projects[0]!.id, '它不是当前工程');
+        await waitCount(first.server.url, 1);
+      } finally {
+        await first.server.close();
+      }
+      // 工程早就有了，再给 --out：不写进列表，但这一次运行里筛选结果放那里
+      const elsewhere = path.join(tmp, 'elsewhere');
+      const second = await launch({
+        root,
+        state: path.join(tmp, 'state-p9'),
+        out: elsewhere,
+      });
+      try {
+        const list = await listProjects(second.server.url);
+        must(list.projects.length === 1, '再给 --root 不该新建工程');
+        must(
+          path.basename(list.projects[0]!.outputDir).endsWith(' proj-root 筛选结果'),
+          '--out 被写进了列表',
+        );
+        const photos = await waitCount(second.server.url, 1);
+        must(
+          (
+            await post(second.server.url, '/api/marks', {
+              ids: [photos[0]!.id],
+              mark: 'keep',
+              by: '验收脚本',
+            })
+          ).ok,
+          '标记没存上',
+        );
+        const preview = await post(second.server.url, '/api/apply', { dryRun: true });
+        const plan = ((await preview.json()) as ApplyResult).plan;
+        must(
+          preview.ok && plan.length === 1 && plan[0]!.to.startsWith(elsewhere),
+          `这一次运行的筛选结果不在 --out 的位置：${plan[0]?.to}`,
+        );
+      } finally {
+        await second.server.close();
+      }
+      // 全新的状态目录加 --root 加 --out：随新建的工程一起记进去
+      const third = await launch({
+        root,
+        state: path.join(tmp, 'state-p9b'),
+        out: elsewhere,
+      });
+      try {
+        must(
+          (await listProjects(third.server.url)).projects[0]!.outputDir === elsewhere,
+          '新建工程的筛选结果位置不是 --out 给的',
+        );
+      } finally {
+        await third.server.close();
+      }
+      return '--root 打开或新建工程的两种情况、--out 的两种用法都对';
     });
 
     await run('AC-14', '照片目录没被动过', async () => {

@@ -6,6 +6,8 @@ export interface EventHandlers {
   marks?: (ids: string[]) => void;
   progress?: (progress: Progress) => void;
   lan?: (data: { enabled: boolean; online: number }) => void;
+  /** 电脑切换了工程：现在打开的是哪个 */
+  project?: (data: { id: string; name: string }) => void;
 }
 
 /** 页面和服务端之间一直开着的一条连接：有变化时服务器主动推过来。 */
@@ -39,6 +41,9 @@ export function useEvents(handlers: EventHandlers) {
       state.online = data.online;
       handlers.lan?.(data);
     });
+    source.addEventListener('project', (event) =>
+      handlers.project?.(read(event) as { id: string; name: string }),
+    );
   }
 
   function close(): void {

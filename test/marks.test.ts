@@ -93,6 +93,16 @@ describe('写盘', () => {
     await marks.set(['b'], 'keep', '电脑');
     expect(readdirSync(path.dirname(file))).toEqual([path.basename(file)]);
   });
+
+  it('flush 等到还没写完的标记都落了盘（切换工程前要用）', async () => {
+    const marks = open();
+    void marks.set(['a'], 'keep', '电脑'); // 不等它写完
+    void marks.set(['b'], 'reject', '手机');
+    await marks.flush();
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ version: 1, marks: marks.all() });
+    // 没有要写的，或者写失败过，也能照常等完
+    await marks.flush();
+  });
 });
 
 describe('文件出问题时', () => {

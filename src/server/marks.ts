@@ -14,6 +14,8 @@ export interface MarkStore {
    * 落盘之后才返回；返回这次动过的照片 id。
    */
   set(ids: string[], mark: Mark | null, by: string): Promise<string[]>;
+  /** 等还没写完的都落了盘。收起这个工程之前（切换工程、退出）要用 */
+  flush(): Promise<void>;
 }
 
 /** 标记文件的形状 */
@@ -98,6 +100,10 @@ export function createMarks(options: MarksOptions): MarkStore {
       });
       writeChain = run.catch(() => undefined);
       return run;
+    },
+
+    flush() {
+      return writeChain.then(() => undefined);
     },
   };
 }
