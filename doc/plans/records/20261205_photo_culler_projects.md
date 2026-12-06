@@ -1,14 +1,14 @@
 ---
 title: 照片筛选器：工程
 summary: 一个照片文件夹就是一个工程：在电脑上选文件夹新建工程，工程名就是文件夹名，标记和筛选结果都跟着工程走；筛选结果放在照片文件夹旁边，名字是"时间戳 文件夹名 筛选结果"；电脑上可以切换工程，手机跟着电脑看当前工程
-status: Locked
+status: Done
 class: L
 type:
 language: zh
 packages: [src/server, src/web, src/shared, test, scripts, README.md]
 requirements: [P1, P2, P3, P4, P5, P6]
 tracker: pending
-mr:                   # gsw-ship 开完 MR/PR 后填链接
+mr: https://github.com/chechem3/photo-culler/pull/2
 ---
 
 ## Why
@@ -434,3 +434,5 @@ AC-P1 到 AC-P7、AC-P9 由 `npm run check` 执行，照片都用临时目录里
 5. 用内置浏览器走查 AC-P8、AC-P10，修发现的问题。
 
 ## Result
+
+PR #2（https://github.com/chechem3/photo-culler/pull/2），2026-12-06 合并。自动项全过：417 个测试、lint 和 build、`npm run check` 23 项（含 AC-P1 到 AC-P7、P9），照片目录前后一个字节未变。走查中修掉 5 处，其中一处和计划不符（选文件夹的窗口换成了带地址栏的那种）。人工项里 AC-P10 用内置浏览器走查通过；AC-P8（亲手点"选择文件夹…"）和 AC-P10 的真机部分实现方没有验证，由需求人合并时自行决定。
